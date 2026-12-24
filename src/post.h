@@ -33,6 +33,7 @@ typedef struct {
 	float dof, saturation, contrast, split_tone;	/* the same for these */
 	float shadow_strength;		/* what full shade takes away, 1 at 100 */
 	float contact_strength, contact_size;	/* the contact shadow settings, 1 at 100 */
+	float ao_strength;		/* the Ambient Occlusion setting, 1 at 100 */
 	float sharpen, bloom, lens_flare;
 	int goggles;			/* the setting is on and the camera is first person */
 	float sun_moved;		/* 1 when the player moved the sun */

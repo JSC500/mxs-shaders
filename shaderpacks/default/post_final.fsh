@@ -10,6 +10,7 @@ uniform float u_proj_a, u_proj_b, u_fx, u_fy;
 uniform float u_sharpen, u_bloom_amount;	/* the settings, 1 at 100 */
 uniform float u_shadow_strength;	/* how dark a sun shadow goes, 1 at 100 */
 uniform float u_contact_strength;	/* the Contact Shadows setting, 1 at 100 */
+uniform float u_ao_strength;	/* the Ambient Occlusion setting, 1 at 100 */
 uniform vec3 u_up, u_sun, u_fog_color;	/* u_sun is where the sun really is, in view space */
 uniform vec3 u_light;		/* the light the scene is shaded with, the moon at night, in view space */
 uniform int u_sky_mask_on;	/* 0 until the skybox has been read */
@@ -227,7 +228,7 @@ void main()
 	 so it only shows up nearby. Left on at 0 it reads as a shadow the setting failed to remove.
 	*/
 	shade_on = step(0.0001, u_shadow_strength);
-	c *= mix(1.0, occlusion.r, AO_STRENGTH * shade_on);
+	c *= max(mix(1.0, occlusion.r, AO_STRENGTH * u_ao_strength * shade_on), 0.0);
 	/* Contact shadows take away direct light only, which is gone after sunset. */
 	c *= max(mix(1.0, occlusion.g, CONTACT_STRENGTH * u_contact_strength * shade_on *
 		 clamp(dot(light_tint(), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0)), 0.0);

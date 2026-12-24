@@ -166,7 +166,7 @@ static GLuint g_prog_ao, g_prog_blur, g_prog_down, g_prog_up, g_prog_final;
 static GLint g_blur_a, g_blur_b;
 static GLint g_blur_dir, g_blur_texel, g_down_first, g_down_texel, g_up_texel;
 static GLint g_ao_texel, g_ao_a, g_ao_b, g_ao_fx, g_ao_fy, g_ao_sun, g_ao_night, g_ao_contact_size;
-static GLint g_final_contact_strength;
+static GLint g_final_contact_strength, g_final_ao_strength;
 
 static int g_w, g_h;
 static GLuint g_tex_color, g_tex_depth, g_fbo_resolve;
@@ -574,6 +574,7 @@ static BOOL load_programs(void)
 	g_ao_night = gl_GetUniformLocation(g_prog_ao, "u_night");
 	g_ao_contact_size = gl_GetUniformLocation(g_prog_ao, "u_contact_size");
 	g_final_contact_strength = gl_GetUniformLocation(g_prog_final, "u_contact_strength");
+	g_final_ao_strength = gl_GetUniformLocation(g_prog_final, "u_ao_strength");
 	g_blur_dir = gl_GetUniformLocation(g_prog_blur, "u_dir");
 	g_blur_texel = gl_GetUniformLocation(g_prog_blur, "u_texel");
 	g_blur_a = gl_GetUniformLocation(g_prog_blur, "u_proj_a");
@@ -1014,6 +1015,7 @@ void post_run(const post_state *s)
 	gl_Uniform1f(g_final_bloom, s->bloom);
 	gl_Uniform1f(g_final_shadow_strength, s->shadow_strength);
 	gl_Uniform1f(g_final_contact_strength, s->contact_strength);
+	gl_Uniform1f(g_final_ao_strength, s->ao_strength);
 	gl_Uniform1i(g_final_shadow_on, s->shadow_matrix != NULL ? 1 : 0);
 	if (s->shadow_matrix) {
 		gl_UniformMatrix4fv(g_final_shadow, 1, 0, s->shadow_matrix);

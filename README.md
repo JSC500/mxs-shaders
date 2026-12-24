@@ -79,6 +79,7 @@ Each shader pack remembers its own sliders. In the file, the default pack's are 
 | `shadow_strength` | 50 | 0 to 100 | Shadow Strength in the panel: the share of a pixel's colour a sun shadow takes away. 100 makes shade black. Above 0 the mod draws its own shadow and hides the shadows the track baked into its ground; at 0 the mod shades nothing at all - no sun shadow, no contact shadows, no ambient occlusion, so not even the dark under a tyre - and the track's baked shadows are what you see. Raise it where the sun is strong, lower it on a track whose shade is already bright |
 | `contact_strength` | 100 | 0 to 200 | Contact Shadows in the panel, saved per pack: how dark the fine shadows right where things touch the ground go. 0 turns them off. Shadow Strength 0 turns them off too |
 | `contact_size` | 100 | 0 to 200 | Contact Shadow Size in the panel, saved per pack: how far from a contact those shadows reach |
+| `ao_strength` | 100 | 0 to 200 | Ambient Occlusion in the panel, saved per pack: how dark the soft shade in corners, under the bike and at the foot of anything close goes. 0 turns it off. Shadow Strength 0 turns it off too |
 | `bloom` | 50 | 0 to 200 | Glow around bright things, 0 turns it off |
 | `shadow_size` | 2048 | 512, 1024, 2048, 4096, 8192 | Shadow sharpness. Lower it on older GPUs: 512 uses a few MB of video memory for the wide shadow map where 8192 uses about 512 MB |
 | `msaa` | 8 | 0, 2, 4, 8 | Edge smoothing, 0 turns it off |

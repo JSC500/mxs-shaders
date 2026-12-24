@@ -276,7 +276,7 @@ static BOOL g_cursor_hidden;
 static BOOL g_reload_requested, g_enabled_changed;	/* from the panel, done at the frame boundary */
 static int g_cfg_fog, g_cfg_parallax, g_cfg_motion_blur, g_cfg_dof, g_cfg_saturation, g_cfg_contrast, g_cfg_split_tone;
 static int g_cfg_hide_hud, g_cfg_hide_cursor, g_cfg_clock, g_cfg_ui_key, g_cfg_enabled;
-static int g_cfg_contact_strength, g_cfg_contact_size;
+static int g_cfg_contact_strength, g_cfg_contact_size, g_cfg_ao_strength;
 static int g_cfg_shadow_strength, g_cfg_sharpen, g_cfg_texture_sharpness, g_cfg_bloom, g_cfg_lens_flare, g_cfg_goggles, g_cfg_sun_turn;
 static int g_cfg_sun_strength;
 static int g_cfg_pov_fov, g_cfg_pov_size, g_cfg_pov_aspect, g_cfg_pov_curve, g_cfg_pov_forward;	/* the POV tab, see pov_view */
@@ -2941,6 +2941,7 @@ static void run_post(void)
 	s.shadow_strength = g_cfg_shadow_strength / 100.0f;
 	s.contact_strength = g_cfg_contact_strength / 100.0f;
 	s.contact_size = g_cfg_contact_size / 100.0f;
+	s.ao_strength = g_cfg_ao_strength / 100.0f;
 	s.bloom = g_cfg_bloom / 100.0f;
 	s.lens_flare = g_cfg_lens_flare / 100.0f;
 	s.goggles = g_cfg_goggles && g_frame_trimmed;
@@ -3417,6 +3418,7 @@ static const ui_item g_ui_items[] = {
 	SLIDER(UI_TAB_WEATHER, "Shadow Strength", L"shadow_strength", g_cfg_shadow_strength, 0, 100, 5),
 	SLIDER(UI_TAB_WEATHER, "Contact Shadows", L"contact_strength", g_cfg_contact_strength, 0, 200, 5),
 	SLIDER(UI_TAB_WEATHER, "Contact Shadow Size", L"contact_size", g_cfg_contact_size, 0, 200, 5),
+	SLIDER(UI_TAB_WEATHER, "Ambient Occlusion", L"ao_strength", g_cfg_ao_strength, 0, 200, 5),
 
 	TOGGLE(UI_TAB_DISPLAY, "Hide Game HUD", L"hide_hud", g_cfg_hide_hud, FALSE),
 	TOGGLE(UI_TAB_DISPLAY, "Hide Cursor in Race", L"hide_cursor", g_cfg_hide_cursor, FALSE),
@@ -4477,6 +4479,7 @@ static void load_live_settings(void)
 	g_cfg_shadow_strength = min(max(pack_int(L"shadow_strength", 50), 0), 100);
 	g_cfg_contact_strength = min(max(pack_int(L"contact_strength", 100), 0), 200);
 	g_cfg_contact_size = min(max(pack_int(L"contact_size", 100), 0), 200);
+	g_cfg_ao_strength = min(max(pack_int(L"ao_strength", 100), 0), 200);
 	g_cfg_sharpen = pack_int(L"sharpen", 40);
 	g_cfg_texture_sharpness = pack_int(L"texture_sharpness", 5);
 	g_cfg_bloom = pack_int(L"bloom", 50);
