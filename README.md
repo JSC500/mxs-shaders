@@ -87,6 +87,7 @@ Each shader pack remembers its own sliders. In the file, the default pack's are 
 | `borderless` | 1 | 0 or 1 | See below |
 | `hide_hud` | 0 | 0 or 1 | Hides the game's HUD in races, such as the tachometer, pitboard, messages and chat. Menus with rows stay visible |
 | `hide_cursor` | 1 | 0 or 1 | Hides the mouse cursor while riding. It comes back in menus |
+| `profile` | 0 | 0 or 1 | Show Profiler in the panel (Display tab, only with `debug=1`, and it does nothing without it): a table in the top right corner with the GPU and CPU time of each stage of a frame - the game's own drawing, the shadow maps, each post pass - averaged over 60 frames. It is also written to `mxs-shaders.log` every 600 frames. Costs nothing when off |
 | `ui_key` | 119 | Windows virtual key code, on Linux too | The key that opens the panel, 119 is F8. Panel Key in the panel sets it for you |
 | `pov_fov` | 0 | 0 to 160 | Field of View on the POV tab, in the game's own `fov` units. 0 keeps the game's |
 | `pov_forward` | 0 | -200 to 200 | Camera Forward: moves the camera along its view, in hundredths of a game unit, back below 0 |

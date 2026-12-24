@@ -25,7 +25,7 @@ MXS_LDFLAGS = -shared -Wl,-z,defs -Wl,--as-needed
 LDLIBS  += -lX11 -ldl -lm
 
 # The shared code, the Linux layer, and the default pack baked in like build.bat does.
-SHARED = src/hooks.c src/post.c src/pack.c src/ui.c
+SHARED = src/hooks.c src/post.c src/pack.c src/prof.c src/ui.c
 LINUX  = src/preload.c src/platform_linux.c src/input_x11.c src/log_linux.c src/win_compat_linux.c
 OBJ    = $(patsubst src/%.c,build/linux/%.o,$(SHARED) $(LINUX)) build/linux/default_pack.o
 LIB    = build/libmxs-shaders.so

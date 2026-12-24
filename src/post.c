@@ -8,6 +8,7 @@
 */
 #include "common.h"
 #include "post.h"
+#include "prof.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -186,7 +187,7 @@ static GLint g_exposure_a, g_exposure_b, g_exposure_fx, g_exposure_fy, g_exposur
 static GLuint g_prog_shafts;
 static GLint g_shafts_a, g_shafts_b, g_shafts_fx, g_shafts_fy, g_shafts_matrix, g_shafts_on;
 static GLint g_final_a, g_final_b, g_final_fx, g_final_fy, g_final_height, g_final_up, g_final_sun, g_final_fog, g_final_amount, g_final_night;
-static GLint g_final_sharpen, g_final_bloom, g_final_shadow_strength, g_final_shadow, g_final_shadow_near, g_final_shadow_on, g_final_sky_mask_on, g_final_sky_mask_view;
+static GLint g_final_sharpen, g_final_bloom, g_final_shadow_strength, g_final_shadow, g_final_shadow_near, g_final_shadow_on, g_final_shadow_moving, g_final_shadow_near_moving, g_final_sky_mask_on, g_final_sky_mask_view;
 static GLuint g_prog_sky, g_tex_sky, g_fbo_sky;	/* the clear sky in every direction */
 static BOOL g_sky_drawn;	/* g_tex_sky holds a sky, not nothing */
 
@@ -283,6 +284,8 @@ static GLuint program(const char *file)
 	gl_Uniform1i(gl_GetUniformLocation(p, "u_shafts"), UNIT_SHAFTS);
 	gl_Uniform1i(gl_GetUniformLocation(p, "u_shadow_map"), SHADOW_UNIT);
 	gl_Uniform1i(gl_GetUniformLocation(p, "u_shadow_near_map"), SHADOW_UNIT + 1);
+	gl_Uniform1i(gl_GetUniformLocation(p, "u_shadow_moving_map"), SHADOW_MOVING_UNIT);
+	gl_Uniform1i(gl_GetUniformLocation(p, "u_shadow_near_moving_map"), SHADOW_MOVING_UNIT + 1);
 	gl_Uniform1i(gl_GetUniformLocation(p, "u_weather_noise"), UNIT_WEATHER_NOISE);
 	gl_Uniform1i(gl_GetUniformLocation(p, "u_sky_mask"), UNIT_SKY_MASK);
 	gl_Uniform1i(gl_GetUniformLocation(p, "u_sky"), UNIT_SKY);
@@ -563,6 +566,8 @@ static BOOL load_programs(void)
 	g_final_shadow = gl_GetUniformLocation(g_prog_final, "u_shadow_matrix");
 	g_final_shadow_near = gl_GetUniformLocation(g_prog_final, "u_shadow_near_matrix");
 	g_final_shadow_on = gl_GetUniformLocation(g_prog_final, "u_shadow_on");
+	g_final_shadow_moving = gl_GetUniformLocation(g_prog_final, "u_shadow_moving");
+	g_final_shadow_near_moving = gl_GetUniformLocation(g_prog_final, "u_shadow_near_moving");
 	weather_find(&g_final_weather, g_prog_final);
 
 	g_ao_texel = gl_GetUniformLocation(g_prog_ao, "u_texel");
@@ -967,6 +972,7 @@ void post_run(const post_state *s)
 	if ((s->w != g_w || s->h != g_h) && !create_targets(s->w, s->h))
 		goto restore;
 
+	prof_mark("post: resolve the scene");
 	gl_BindFramebuffer(GL_READ_FRAMEBUFFER, s->scene_fbo);
 	gl_BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_fbo_resolve);
 	gl_BlitFramebuffer(0, 0, g_w, g_h, 0, 0, g_w, g_h, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
@@ -974,22 +980,32 @@ void post_run(const post_state *s)
 	bind_unit(UNIT_COLOR, g_tex_color);
 	bind_unit(UNIT_DEPTH, g_tex_depth);
 
+	prof_mark("post: AO, contact shadows");
 	pass_ao(s);
+	prof_mark("post: light shafts");
 	pass_shafts(s);
-	if (s->bloom > 0.0f)
+	if (s->bloom > 0.0f) {
+		prof_mark("post: bloom");
 		pass_bloom();
+	}
+	prof_mark("post: exposure");
 	pass_exposure(s);
-	if (s->sky_mask)
+	if (s->sky_mask) {
+		prof_mark("post: sky");
 		pass_sky(s);
+	}
 	/* The clouds are drawn into the atmosphere, so they need the skybox read too. */
-	if (s->sky_mask && s->cloud_quality != CLOUDS_OFF)
+	if (s->sky_mask && s->cloud_quality != CLOUDS_OFF) {
+		prof_mark("post: clouds");
 		pass_clouds(s);
-	else
+	} else {
 		release_clouds();
+	}
 
 	bind_unit(UNIT_AO, g_tex_ao[0]);
 	bind_unit(UNIT_BLOOM, g_tex_bloom[0]);
 	bind_unit(UNIT_SHAFTS, g_tex_shafts[0]);
+	prof_mark("post: final (shadows, fog)");
 	/* Back into the scene, still linear: the particle phase draws over it before the lens. */
 	gl_BindFramebuffer(GL_FRAMEBUFFER, s->scene_fbo);
 	gl_Viewport(0, 0, g_w, g_h);
@@ -1017,6 +1033,8 @@ void post_run(const post_state *s)
 	gl_Uniform1f(g_final_contact_strength, s->contact_strength);
 	gl_Uniform1f(g_final_ao_strength, s->ao_strength);
 	gl_Uniform1i(g_final_shadow_on, s->shadow_matrix != NULL ? 1 : 0);
+	gl_Uniform1i(g_final_shadow_moving, s->shadow_matrix && s->shadow_moving);
+	gl_Uniform1i(g_final_shadow_near_moving, s->shadow_matrix && s->shadow_near_moving);
 	if (s->shadow_matrix) {
 		gl_UniformMatrix4fv(g_final_shadow, 1, 0, s->shadow_matrix);
 		gl_UniformMatrix4fv(g_final_shadow_near, 1, 0, s->shadow_near_matrix);
@@ -1055,12 +1073,19 @@ restore:
  and ungraded against the scene, and a bend there left them unbent on a bent scene.
  s must be the state post_run had this frame, with the state to put back updated.
 */
-void post_finish(const post_state *s)
+/*
+ The finished picture goes to out_fbo, single sampled: the scene stays multisampled only
+ while there is geometry to smooth. Writing the lens and the bend back into the 8x float
+ buffer, to resolve it again for the window, cost a full multisampled write and two more
+ resolves a frame (about 1.3 ms at 3440x1440 on a 4070 Ti, from the profiler).
+*/
+BOOL post_finish(const post_state *s)
 {
 	GLboolean blend, depth, cull, scissor;
+	BOOL bend = s->curve && g_prog_curve;
 
-	if (!g_ready || !g_fbo_resolve || s->w != g_w || s->h != g_h)
-		return;
+	if (!g_ready || !g_fbo_resolve || !s->out_fbo || s->w != g_w || s->h != g_h)
+		return FALSE;
 
 	blend = gl_IsEnabled(GL_BLEND);
 	depth = gl_IsEnabled(GL_DEPTH_TEST);
@@ -1073,12 +1098,19 @@ void post_finish(const post_state *s)
 	gl_BindVertexArray(g_vao);
 	gl_Viewport(0, 0, g_w, g_h);
 
+	prof_mark("post: lens (resolve, grading)");
 	/* The scene is multisampled: resolve it, particles and all, for the lens to read. */
 	gl_BindFramebuffer(GL_READ_FRAMEBUFFER, s->scene_fbo);
 	gl_BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_fbo_comp);
 	gl_BlitFramebuffer(0, 0, g_w, g_h, 0, 0, g_w, g_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-	gl_BindFramebuffer(GL_FRAMEBUFFER, s->scene_fbo);
+	/* With a bend the lens draws flat into its own target, which the bend then reads. */
+	if (bend && !g_fbo_curve) {
+		gl_ActiveTexture(GL_TEXTURE0 + UNIT_SRC);
+		g_tex_curve = new_texture(GL_RGBA16F, GL_RGBA, GL_FLOAT, g_w, g_h, GL_LINEAR);
+		g_fbo_curve = new_fbo(g_tex_curve);
+	}
+	gl_BindFramebuffer(GL_FRAMEBUFFER, bend ? g_fbo_curve : s->out_fbo);
 	bind_unit(UNIT_SRC, g_tex_comp);
 	bind_unit(UNIT_COLOR, g_tex_color);
 	bind_unit(UNIT_DEPTH, g_tex_depth);
@@ -1106,17 +1138,9 @@ void post_finish(const post_state *s)
 	weather_send(&g_lens_weather, s);
 	fullscreen();
 
-	if (s->curve && g_prog_curve) {
-		if (!g_fbo_curve) {
-			gl_ActiveTexture(GL_TEXTURE0 + UNIT_SRC);
-			g_tex_curve = new_texture(GL_RGBA16F, GL_RGBA, GL_FLOAT, g_w, g_h, GL_LINEAR);
-			g_fbo_curve = new_fbo(g_tex_curve);
-		}
-		gl_BindFramebuffer(GL_READ_FRAMEBUFFER, s->scene_fbo);
-		gl_BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_fbo_curve);
-		gl_BlitFramebuffer(0, 0, g_w, g_h, 0, 0, g_w, g_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-
-		gl_BindFramebuffer(GL_FRAMEBUFFER, s->scene_fbo);
+	if (bend) {
+		prof_mark("post: curved screen");
+		gl_BindFramebuffer(GL_FRAMEBUFFER, s->out_fbo);
 		bind_unit(UNIT_SRC, g_tex_curve);
 		gl_UseProgram(g_prog_curve);
 		gl_Uniform2f(g_curve_screen, s->curve[0], s->curve[1]);
@@ -1128,7 +1152,7 @@ void post_finish(const post_state *s)
 		release_curve();
 	}
 
-	gl_BindFramebuffer(GL_FRAMEBUFFER, s->scene_fbo);
+	gl_BindFramebuffer(GL_FRAMEBUFFER, s->out_fbo);
 	gl_UseProgram(s->program);
 	gl_BindVertexArray(s->vao);
 	gl_ActiveTexture(s->active_unit);
@@ -1142,6 +1166,7 @@ void post_finish(const post_state *s)
 		gl_Enable(GL_CULL_FACE);
 	if (scissor)
 		gl_Enable(GL_SCISSOR_TEST);
+	return TRUE;
 }
 
 void post_context_lost(void)

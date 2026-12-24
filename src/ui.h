@@ -41,6 +41,8 @@ BOOL ui_is_open(void);
 BOOL ui_is_reading_key(void);	/* the player is choosing a new panel key */
 void ui_toggle(HWND game);
 void ui_draw(HWND game, int w, int h, const wchar_t *pack, const ui_state *s);
+/* Lines drawn over the game while the panel is closed, tab separated columns: the profiler. */
+void ui_set_overlay(const char *const *lines, int count);
 
 /* Implemented by hooks.c. */
 void ui_setting_changed(const ui_item *item);

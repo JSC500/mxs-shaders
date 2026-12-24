@@ -21,6 +21,7 @@ uniform float u_cloud_margin;	/* how much wider than the screen they were drawn 
 
 /* Once a pixel here, so the sun shadow can afford a smoother filter than the game's shaders. */
 #define SHADOW_TAPS 16
+#define SHADOW_MOVING_MAP
 #include "common.glsl"
 #include "sky.glsl"
 

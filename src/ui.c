@@ -97,6 +97,8 @@ static void (WINAPI *gl_BindAttribLocation)(GLuint, GLuint, const GLchar *);
 static void (WINAPI *gl_BindFramebuffer)(GLenum, GLuint);
 
 static BOOL g_ready, g_open;
+static const char *const *g_overlay;	/* lines shown over the game while the panel is closed */
+static int g_overlay_count;
 static const ui_item *g_items;
 static int g_item_count;
 static GLuint g_prog, g_vao, g_vbo, g_font;
@@ -908,12 +910,61 @@ static void panel(HWND game, int w, int h, const wchar_t *pack, const ui_state *
 		ui_toggle(game);
 }
 
+void ui_set_overlay(const char *const *lines, int count)
+{
+	g_overlay = lines;
+	g_overlay_count = count;
+}
+
+/* One part of an overlay line: lines are tab separated columns. */
+static const char *column(const char *line, int index, char *out, int size)
+{
+	int n = 0;
+
+	for (; index > 0 && *line; line++)
+		if (*line == '\t')
+			index--;
+	while (*line && *line != '\t' && n < size - 1)
+		out[n++] = *line++;
+	out[n] = 0;
+	return out;
+}
+
+/* A table in the top right corner: a name and two numbers a line, the numbers right aligned. */
+static void overlay(int w)
+{
+	float row = g_font_px * 1.45f, pad = g_font_px * 0.6f, name_w = 0.0f, num_w = text_width("000.00");
+	float table_w, x, y = row * 2.0f;
+	char part[96];
+	int i, c;
+
+	for (i = 0; i < g_overlay_count; i++) {
+		name_w = max(name_w, text_width(column(g_overlay[i], 0, part, sizeof part)));
+		for (c = 1; c <= 2; c++)
+			num_w = max(num_w, text_width(column(g_overlay[i], c, part, sizeof part)));
+	}
+	table_w = pad + name_w + 2.0f * (pad * 2.0f + num_w) + pad;
+	x = w - table_w - row;
+	label_box(x, y, table_w, row * g_overlay_count + pad);
+	y += pad * 0.5f;
+	for (i = 0; i < g_overlay_count; i++, y += row) {
+		text(x + pad, y, row, column(g_overlay[i], 0, part, sizeof part), TEXT_LIGHT);
+		for (c = 1; c <= 2; c++) {
+			float right = x + pad + name_w + c * (pad * 2.0f + num_w);
+
+			column(g_overlay[i], c, part, sizeof part);
+			text(right - text_width(part), y, row, part, TEXT_LIGHT);
+		}
+	}
+}
+
 void ui_draw(HWND game, int w, int h, const wchar_t *pack, const ui_state *s)
 {
 	GLboolean blend, depth, cull, scissor, coverage;
-	int px = h / 26 * 3 / 5;
+	/* The overlay is read in passing, so smaller than the panel's menu text. */
+	int px = g_open ? h / 26 * 3 / 5 : h / 46 * 3 / 5;
 
-	if (!g_ready || !g_open || w <= 0 || h <= 0)
+	if (!g_ready || (!g_open && !g_overlay_count) || w <= 0 || h <= 0)
 		return;
 
 	blend = gl_IsEnabled(GL_BLEND);
@@ -932,7 +983,10 @@ void ui_draw(HWND game, int w, int h, const wchar_t *pack, const ui_state *s)
 		font_build(px);
 
 	g_vertex_count = 0;
-	panel(game, w, h, pack, s);
+	if (g_open)
+		panel(game, w, h, pack, s);
+	else
+		overlay(w);
 
 	gl_BindFramebuffer(GL_FRAMEBUFFER, 0);
 	gl_Viewport(0, 0, w, h);

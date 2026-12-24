@@ -136,6 +136,15 @@ uniform sampler2DShadow u_shadow_map, u_shadow_near_map;
 uniform mat4 u_shadow_matrix, u_shadow_near_matrix;
 uniform int u_shadow_on;
 uniform int u_shadow_pass;	/* set while the mod renders the map: only depth matters */
+#ifdef SHADOW_MOVING_MAP
+/*
+ From Shadow Quality High up both maps cache the scenery and are redrawn a strip a frame,
+ and what moves is drawn every frame into a moving map of each, through the same matrix. Only
+ post_final.fsh reads them: the game's own shaders take the maps whole, without a post pass.
+*/
+uniform sampler2DShadow u_shadow_moving_map, u_shadow_near_moving_map;
+uniform int u_shadow_moving, u_shadow_near_moving;
+#endif
 
 /*
  Taps per lookup. The game's shaders run this many times a pixel, under foliage and
@@ -190,7 +199,7 @@ float shadow_depth_bias(float spread, vec3 map_z, vec3 n)
 float sun_shadow_at(vec3 pos, vec3 n, float ignore_meters, float pos_error)
 {
 	float bias = 0.00002 + ignore_meters / 1600.0;
-	float edge, far_edge, spread, far_bias, near_radius, near_spread, inset, near_shadow = 1.0, far_shadow = 1.0;
+	float edge, far_edge, spread, far_bias, near_radius, near_spread, near_bias, inset, near_shadow = 1.0, far_shadow = 1.0;
 	vec3 near_c, far_c, map_x, map_z, near_x;
 
 	if (u_shadow_on == 0)
@@ -235,15 +244,30 @@ float sun_shadow_at(vec3 pos, vec3 n, float ignore_meters, float pos_error)
 		 jersey wore the map's grid as flat squares.
 		*/
 		near_spread = near_radius * 2.0 / length(near_x);
-		near_shadow = shadow_lookup(u_shadow_near_map, near_c, near_radius,
-					    mix(bias, far_bias, edge * edge) +
-					    shadow_depth_bias(near_spread + pos_error, map_z, n));
+		near_bias = mix(bias, far_bias, edge * edge) + shadow_depth_bias(near_spread + pos_error, map_z, n);
+		near_shadow = shadow_lookup(u_shadow_near_map, near_c, near_radius, near_bias);
+#ifdef SHADOW_MOVING_MAP
+		/* The same size and matrix as the sharp map, so the same lookup. */
+		if (u_shadow_near_moving != 0)
+			near_shadow *= shadow_lookup(u_shadow_near_moving_map, near_c, near_radius, near_bias);
+#endif
 	}
 	/* The wide map fades out before its border, so its end isn't a visible line. */
 	far_edge = max(abs(far_c.x - 0.5), abs(far_c.y - 0.5)) * 2.0;
-	if (edge > 0.0 && far_edge < 1.0)
-		far_shadow = mix(shadow_lookup(u_shadow_map, far_c, 2.5 / float(textureSize(u_shadow_map, 0).x), far_bias),
-				 1.0, smoothstep(0.85, 1.0, far_edge));
+	if (edge > 0.0 && far_edge < 1.0) {
+		far_shadow = shadow_lookup(u_shadow_map, far_c, 2.5 / float(textureSize(u_shadow_map, 0).x), far_bias);
+#ifdef SHADOW_MOVING_MAP
+		/* At half the size its texels are twice as wide, and its bias follows them. */
+		if (u_shadow_moving != 0) {
+			float moving_size = float(textureSize(u_shadow_moving_map, 0).x);
+			float moving_spread = max(2.5 / moving_size * 2.0 / length(map_x), 0.75);
+
+			far_shadow *= shadow_lookup(u_shadow_moving_map, far_c, 2.5 / moving_size,
+						    bias + shadow_depth_bias(moving_spread + pos_error, map_z, n));
+		}
+#endif
+		far_shadow = mix(far_shadow, 1.0, smoothstep(0.85, 1.0, far_edge));
+	}
 
 	return mix(near_shadow, far_shadow, edge);
 }

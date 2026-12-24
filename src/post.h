@@ -6,12 +6,14 @@ typedef unsigned char GLboolean;
 typedef char GLchar;
 
 #define SHADOW_UNIT 8	/* and the next one, kept bound during a race */
+#define SHADOW_MOVING_UNIT 23	/* the wide map's moving casters, above the clouds' noise at 22, and the sharp map's at 24 */
 
 enum { CLOUDS_OFF, CLOUDS_LOW, CLOUDS_MEDIUM, CLOUDS_HIGH };	/* the Cloud Quality setting */
 
 /* What post_run needs from the frame, and the game state it has to put back. */
 typedef struct {
 	GLuint scene_fbo;
+	GLuint out_fbo;		/* single sample, where post_finish puts the finished picture for the HUD */
 	int w, h;
 	const float *projection;
 	const float *sun_view;		/* the light the scene is shaded with, the moon at night */
@@ -28,6 +30,8 @@ typedef struct {
 	const float *fog_color;		/* the game's, gamma encoded */
 	const float *shadow_matrix;	/* view space to wide shadow map, NULL without one */
 	const float *shadow_near_matrix;	/* and to the sharp map around the rider */
+	int shadow_moving;		/* the wide map's moving casters are drawn, at SHADOW_MOVING_UNIT */
+	int shadow_near_moving;		/* and the sharp map's, at SHADOW_MOVING_UNIT + 1 */
 	float camera_height;		/* above the ground around the rider */
 	float fog_amount;		/* the fog setting, 1 is the pack's default */
 	float dof, saturation, contrast, split_tone;	/* the same for these */
@@ -62,7 +66,8 @@ void post_run(const post_state *s);
 void post_reload(void);
 BOOL post_ready(void);
 BOOL post_curve_ready(void);	/* the pack can bend the picture for a curved screen */
-void post_finish(const post_state *s);	/* after the particles, before the HUD: the lens, then the bend for a curved screen */
+/* After the particles, before the HUD: the lens, then the bend for a curved screen, into out_fbo. FALSE if it drew nothing. */
+BOOL post_finish(const post_state *s);
 GLuint post_sky_texture(void);	/* the clear sky in every direction, 0 until there is one */
 /* The last clouds drawn, 0 if there are none, with the view they were drawn from: world to view, and x and y scale. */
 GLuint post_cloud_texture(float *view_from_world, float *scale);

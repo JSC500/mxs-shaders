@@ -9,6 +9,7 @@
 #include "common.h"
 #include "post.h"
 #include "ui.h"
+#include "prof.h"
 #ifndef _WIN32
 #include "platform.h"
 #endif
@@ -32,6 +33,7 @@
 #define GL_MAX_TEXTURE_MAX_ANISOTROPY 0x84FF
 #define GL_MAX_SAMPLES 0x8D57
 #define GL_SCISSOR_TEST 0x0C11
+#define GL_SCISSOR_BOX 0x0C10
 #define GL_FRAMEBUFFER 0x8D40
 #define GL_READ_FRAMEBUFFER 0x8CA8
 #define GL_DRAW_FRAMEBUFFER 0x8CA9
@@ -146,6 +148,17 @@ enum { ROLE_NONE, ROLE_TERRAIN, ROLE_MODEL };
 #define SHADOW_NEAR_RANGE 80.0f	/* at Low and Ultra, see shadow_near_range; centred half ahead */
 #define SHADOW_RANGE 500	/* the wide map's reach in front of the camera, see SHADOW_DEPTH_RANGE */
 #define SHADOW_MAX_MOTION 2.0f	/* per frame, more than this is a camera cut */
+/*
+ From Shadow Quality High (a 4096 wide map) up both maps cache their still casters: one strip
+ of a spare map is drawn a frame, and the finished spare takes over. What moves is drawn every
+ frame into a moving map of its own, through the same matrix.
+*/
+#define MAP_CACHE_MIN 4096		/* the wide map's size from which both maps are cached */
+#define WIDE_CACHE_TEXELS 1024		/* the wide map's strip height: Ultra takes 8 frames, High 4 */
+#define SHARP_CACHE_STRIPS 4		/* the sharp map follows the rider closely, so it is redrawn sooner */
+#define MAP_CACHE_CUT 0.25f		/* of the reach: a map this far from where it should be is redrawn at once */
+#define MOVING_HOLD 600			/* frames a mesh counts as moving after it last moved */
+#define RIDER_RADIUS 2.5f		/* past the outermost bone, for a rider's bounds */
 #define GROUND_FOLLOW 0.002f	/* per frame, slow enough to ride out jumps */
 #define GROUND_MAX_CLIMB 60.0f	/* further than this is a new track or a teleport */
 #define HUD_MENU_BOXES 8	/* the HUD draws one or two, the smallest menu seen has dozens */
@@ -192,6 +205,19 @@ static GLuint g_shadow_fbo[SHADOW_CASCADES], g_shadow_tex[SHADOW_CASCADES];
 static int g_shadow_size_made;	/* the wide map's size, which Shadow Quality changes live */
 static int g_shadow_near_made;	/* and the sharp map's, which follows its reach */
 static void shadow_maps_create(BOOL wide_only);	/* objects are made once, storage follows the size */
+typedef struct {
+	GLuint spare_fbo, spare_tex;	/* the cached map being redrawn, strip by strip */
+	GLuint moving_fbo, moving_tex;	/* what moves, every frame, through the map's matrix */
+	int strips;			/* strips per redraw, 0 without a cache */
+	int strip;			/* the spare's next strip */
+	int moving_size;
+	float spare_matrix[16];		/* world to the spare */
+	BOOL valid;			/* the map holds a finished cache for its g_light_matrix */
+	BOOL redraw;			/* this frame draws the whole map, as without a cache */
+	BOOL on;			/* this frame uses the cache */
+	BOOL moving_drawn;		/* the moving map holds this frame's casters */
+} map_cache;
+static map_cache g_cache[SHADOW_CASCADES];
 static BOOL g_shadow_frame;	/* this frame draws the 3D scene, so its map can be drawn */
 static BOOL g_shadow_ready;	/* a finished map exists to sample */
 static unsigned char *g_rec, *g_rec_prev;
@@ -266,7 +292,17 @@ static int g_cfg_gl_major, g_cfg_gl_minor, g_cfg_msaa, g_cfg_aniso, g_cfg_gl_deb
 static float g_aniso, g_aniso_setting, g_lod_bias;
 static unsigned g_aniso_count;
 static HGLRC g_main_rc;
-static GLuint g_fbo, g_fbo_color, g_fbo_depth, g_present_fbo, g_present_color;
+static GLuint g_fbo, g_fbo_color, g_fbo_depth, g_present_fbo, g_present_color, g_present_depth;
+/*
+ After the lens the picture is finished and single sampled: from the HUD on, the game's
+ framebuffer is g_present_fbo, which present then copies to the window as it is.
+*/
+static BOOL g_hud_target;
+
+static GLuint game_target(void)
+{
+	return g_hud_target && g_present_fbo ? g_present_fbo : g_fbo;
+}
 static int g_fbo_w, g_fbo_h, g_fbo_samples;
 static int g_cfg_borderless;
 static wchar_t g_cfg_pack[64];
@@ -276,6 +312,7 @@ static BOOL g_cursor_hidden;
 static BOOL g_reload_requested, g_enabled_changed;	/* from the panel, done at the frame boundary */
 static int g_cfg_fog, g_cfg_parallax, g_cfg_motion_blur, g_cfg_dof, g_cfg_saturation, g_cfg_contrast, g_cfg_split_tone;
 static int g_cfg_hide_hud, g_cfg_hide_cursor, g_cfg_clock, g_cfg_ui_key, g_cfg_enabled;
+static int g_cfg_profile;	/* the profiler overlay */
 static int g_cfg_contact_strength, g_cfg_contact_size, g_cfg_ao_strength;
 static int g_cfg_shadow_strength, g_cfg_sharpen, g_cfg_texture_sharpness, g_cfg_bloom, g_cfg_lens_flare, g_cfg_goggles, g_cfg_sun_turn;
 static int g_cfg_sun_strength;
@@ -338,6 +375,10 @@ static glGetUniformLocation_t real_glGetUniformLocation;
 static glFramebufferTexture2D_t real_glFramebufferTexture2D;
 typedef void (WINAPI *glGenTextures_t)(GLsizei, GLuint *);
 static glGenTextures_t my_glGenTextures;
+typedef void (WINAPI *glScissor_t)(GLint, GLint, GLsizei, GLsizei);
+typedef void (WINAPI *glDeleteTextures_t)(GLsizei, const GLuint *);
+static glScissor_t my_glScissor;
+static glDeleteTextures_t my_glDeleteTextures;
 static glDrawBuffer_t my_glDrawBuffer;
 static glReadBuffer_t my_glReadBuffer;
 static glProgramUniformMatrix4fv_t my_glProgramUniformMatrix4fv;
@@ -460,6 +501,7 @@ static void log_frame_stats(const char *source)
 		g_frame, fps, g_gpu_samples ? g_gpu_ns / 1e6 / g_gpu_samples : 0.0,
 		g_draws, g_dynamic_draws, g_clears, g_binds, g_programs, g_aniso_count, source);
 	g_gpu_ns = g_gpu_samples = 0;
+	prof_log();
 }
 
 static void timer_begin(void)
@@ -568,12 +610,18 @@ static void frame_boundary(const char *source)
 	if (g_frame % 600 == 0)
 		log_frame_stats(source);
 	view_state_log();
+	prof_enable(g_cfg_profile && g_cfg_debug);
 
 	g_frame++;
 	g_draws = g_clears = g_binds = g_programs = g_dynamic_draws = 0;
 	g_shadow_ready = g_shadow_frame && !g_rec_overflow;
 	g_shadow_frame = FALSE;
 	g_post_done = g_particle_phase = g_hud_phase = g_post_finish_due = FALSE;
+	/* The next frame draws its scene multisampled again. */
+	if (g_hud_target) {
+		g_hud_target = FALSE;
+		bind_current_fb();
+	}
 	g_hud_boxes_last = g_hud_boxes;
 	g_hud_boxes = 0;
 	g_sky_draws = 0;
@@ -663,14 +711,16 @@ static void frame_boundary(const char *source)
 static void count_draw(void)
 {
 	/* Timing starts at the first draw so the frame limiter's wait isn't counted. */
-	if (!g_timer_active)
+	if (!g_timer_active) {
 		timer_begin();
+		prof_mark("game: sky");
+	}
 	g_draws++;
 }
 
 static void bind_current_fb(void)
 {
-	real_glBindFramebuffer(GL_FRAMEBUFFER, g_cur_fb == 0 && g_fbo ? g_fbo : g_cur_fb);
+	real_glBindFramebuffer(GL_FRAMEBUFFER, g_cur_fb == 0 && g_fbo ? game_target() : g_cur_fb);
 }
 
 #define REC_ARENA (16 * 1024 * 1024)
@@ -1045,6 +1095,87 @@ static void weather_noise_create(void)
 	real_glActiveTexture(g_active_unit);
 }
 
+/* A depth map to render into and sample with comparison, white past its border. */
+static BOOL depth_map_make(GLuint tex, GLuint fbo, int size, int unit)
+{
+	static const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	GLenum status;
+
+	real_glActiveTexture(GL_TEXTURE0 + unit);
+	real_glBindTexture(GL_TEXTURE_2D, tex);
+	real_glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, size, size,
+			  0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+	real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+	real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+	real_glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, white);
+	real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+	real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+
+	real_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	real_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
+	my_glDrawBuffer(GL_NONE);
+	my_glReadBuffer(GL_NONE);
+	status = my_glCheckFramebufferStatus(GL_FRAMEBUFFER);
+	real_glBindTexture(GL_TEXTURE_2D, 0);
+	if (status != GL_FRAMEBUFFER_COMPLETE) {
+		log_msg("shadow framebuffer incomplete (%x)", status);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static void map_cache_free(map_cache *k)
+{
+	if (k->spare_tex)
+		my_glDeleteTextures(1, &k->spare_tex);
+	if (k->moving_tex)
+		my_glDeleteTextures(1, &k->moving_tex);
+	if (k->spare_fbo)
+		my_glDeleteFramebuffers(1, &k->spare_fbo);
+	if (k->moving_fbo)
+		my_glDeleteFramebuffers(1, &k->moving_fbo);
+	k->spare_tex = k->moving_tex = k->spare_fbo = k->moving_fbo = 0;
+	k->strips = 0;
+}
+
+/*
+ Below MAP_CACHE_MIN both maps are cheap enough to draw every frame, and the spares and
+ moving maps would only cost memory: at Ultra 256 + 64 MB for the wide map and 2 x 64 MB
+ for the sharp one, at High 64 + 16 and 2 x 205. The wide moving map is half the size:
+ what is in it is far away, since the sharp one draws what is near. The sharp one's
+ riders are close, so it keeps its size.
+*/
+static void map_cache_create(int c)
+{
+	map_cache *k = &g_cache[c];
+	int size = c ? shadow_near_size() : g_cfg_shadow_size;
+
+	k->valid = FALSE;
+	k->strip = 0;
+	if (g_cfg_shadow_size < MAP_CACHE_MIN || !my_glScissor || !my_glDeleteTextures) {
+		map_cache_free(k);
+		return;
+	}
+	if (!k->spare_tex) {
+		my_glGenTextures(1, &k->spare_tex);
+		my_glGenTextures(1, &k->moving_tex);
+		my_glGenFramebuffers(1, &k->spare_fbo);
+		my_glGenFramebuffers(1, &k->moving_fbo);
+	}
+	k->moving_size = c ? size : size / 2;
+	if (!depth_map_make(k->spare_tex, k->spare_fbo, size, SHADOW_MOVING_UNIT + c) ||
+	    !depth_map_make(k->moving_tex, k->moving_fbo, k->moving_size, SHADOW_MOVING_UNIT + c)) {
+		log_msg("shadows: no cache for map %d", c);
+		map_cache_free(k);
+		return;
+	}
+	k->strips = c ? SHARP_CACHE_STRIPS : size / WIDE_CACHE_TEXELS;
+	log_msg("shadows: map %d caches its scenery, redrawn over %d frames, moving casters in a %d map",
+		c, k->strips, k->moving_size);
+}
+
 /*
  (Re)allocates the maps' storage at the sizes they have now, on objects shadow_create makes.
  Shadow Quality is live, so this runs again at a frame boundary when it changes, and it has to:
@@ -1054,39 +1185,22 @@ static void weather_noise_create(void)
 */
 static void shadow_maps_create(BOOL wide_only)
 {
-	static const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-	GLenum status;
 	int i, maps = wide_only ? 1 : SHADOW_CASCADES;
 
 	for (i = 0; i < maps; i++) {
-		int size = i ? shadow_near_size() : g_cfg_shadow_size;
-
-		real_glActiveTexture(GL_TEXTURE0 + SHADOW_UNIT + i);
-		real_glBindTexture(GL_TEXTURE_2D, g_shadow_tex[i]);
-		real_glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, size, size,
-				  0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
-		real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
-		real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
-		real_glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, white);
-		real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
-		real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
-
-		real_glBindFramebuffer(GL_FRAMEBUFFER, g_shadow_fbo[i]);
-		real_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D,
-					    g_shadow_tex[i], 0);
-		my_glDrawBuffer(GL_NONE);
-		my_glReadBuffer(GL_NONE);
-		status = my_glCheckFramebufferStatus(GL_FRAMEBUFFER);
-		real_glBindTexture(GL_TEXTURE_2D, 0);
-		if (status != GL_FRAMEBUFFER_COMPLETE) {
-			log_msg("shadow framebuffer incomplete (%x), shadows off", status);
+		if (!depth_map_make(g_shadow_tex[i], g_shadow_fbo[i], i ? shadow_near_size() : g_cfg_shadow_size,
+				    SHADOW_UNIT + i)) {
+			log_msg("shadows off");
 			g_shadow_enabled = FALSE;
+			map_cache_free(&g_cache[0]);
+			map_cache_free(&g_cache[1]);
 			real_glActiveTexture(GL_TEXTURE0);
 			return;
 		}
 	}
+	/* Either way both caches: the tier decides whether there are any. */
+	for (i = 0; i < SHADOW_CASCADES; i++)
+		map_cache_create(i);
 	real_glActiveTexture(GL_TEXTURE0);
 	g_shadow_size_made = g_cfg_shadow_size;
 	g_shadow_near_made = shadow_near_size();
@@ -1105,6 +1219,8 @@ static void shadow_create(void)
 	g_shadow_enabled = TRUE;
 	my_glGenFramebuffers(SHADOW_CASCADES, g_shadow_fbo);
 	my_glGenTextures(SHADOW_CASCADES, g_shadow_tex);
+	/* A new context: the old cache's names died with the last one. */
+	memset(g_cache, 0, sizeof g_cache);
 	shadow_maps_create(FALSE);
 	my_glGenTextures(1, &g_white_tex);
 	real_glBindTexture(GL_TEXTURE_2D, g_white_tex);
@@ -1308,13 +1424,64 @@ static void frame_step_update(const float *inv_view)
 	}
 }
 
+/* The sun's direction in two light matrices, from their depth rows: the same within a tenth of a degree. */
+static BOOL light_same_sun(const float *a, const float *b)
+{
+	float d = (a[2] * b[2] + a[6] * b[6] + a[10] * b[10]) * SHADOW_DEPTH_RANGE * SHADOW_DEPTH_RANGE;
+
+	return d > 1.0f - 2e-6f;
+}
+
+/*
+ Which map this frame reads, given where it should be. A cache is kept while it is no
+ further than MAP_CACHE_CUT of its reach from there and the sun hasn't moved; the spare,
+ once every strip of it is drawn, takes over and starts again from here. Anything else (the
+ first frame, a camera cut, a sun moved in the panel) draws the whole map this frame, which
+ is what every frame did before the cache.
+*/
+static void map_cache_frame(int c, const float *wanted, float range)
+{
+	map_cache *k = &g_cache[c];
+	float *now = g_light_matrix[c];
+	float cut = range * MAP_CACHE_CUT;
+
+	k->moving_drawn = FALSE;
+	k->redraw = TRUE;
+	k->on = k->strips > 0 && g_cfg_post && g_fbo && post_ready();
+	if (!k->on) {
+		k->valid = FALSE;
+		memcpy(now, wanted, sizeof g_light_matrix[c]);
+		return;
+	}
+	if (k->valid && light_same_sun(now, wanted) &&
+	    fabs(now[12] - wanted[12]) * range <= cut &&
+	    fabs(now[13] - wanted[13]) * range <= cut &&
+	    fabs(now[14] - wanted[14]) * SHADOW_DEPTH_RANGE <= cut) {
+		GLuint t;
+
+		k->redraw = FALSE;
+		if (k->strip < k->strips)
+			return;
+		t = g_shadow_tex[c], g_shadow_tex[c] = k->spare_tex, k->spare_tex = t;
+		t = g_shadow_fbo[c], g_shadow_fbo[c] = k->spare_fbo, k->spare_fbo = t;
+		memcpy(now, k->spare_matrix, sizeof g_light_matrix[c]);
+	} else {
+		/* Valid again once the replay has drawn it: a frame can end without one. */
+		memcpy(now, wanted, sizeof g_light_matrix[c]);
+		k->valid = FALSE;
+	}
+	memcpy(k->spare_matrix, wanted, sizeof k->spare_matrix);
+	k->strip = 0;
+}
+
 /* Called with this frame's view matrix, before the first terrain draw. */
 static void shadow_frame_start(const float *view)
 {
-	float inv_view[16];
+	float inv_view[16], wide[16], sharp[16];
 	int c;
 
 	/* Shadow frames carry every other effect, so without one the game draws as it would alone. */
+	prof_mark("game: terrain, models");
 	if (!g_shadow_enabled || !g_have_light || !g_cfg_enabled)
 		return;
 	hdr_set(g_cfg_post && g_fbo && post_ready());
@@ -1348,9 +1515,11 @@ static void shadow_frame_start(const float *view)
 		my_glProgramUniform3fv(g_sprite_prog, g_loc_screen[g_sprite_prog], 1, screen);
 	}
 
-	if (!build_light_matrix(g_light_matrix[0], inv_view, (float)g_cfg_shadow_range, g_cfg_shadow_size) ||
-	    !build_light_matrix(g_light_matrix[1], inv_view, shadow_near_range(), shadow_near_size()))
+	if (!build_light_matrix(wide, inv_view, (float)g_cfg_shadow_range, g_cfg_shadow_size) ||
+	    !build_light_matrix(sharp, inv_view, shadow_near_range(), shadow_near_size()))
 		return;
+	map_cache_frame(0, wide, (float)g_cfg_shadow_range);
+	map_cache_frame(1, sharp, shadow_near_range());
 
 	/*
 	 With post there is a pass at the end of the frame that reads a map drawn from this
@@ -2812,7 +2981,9 @@ static void fbo_destroy(void)
 	my_glDeleteRenderbuffers(1, &g_fbo_depth);
 	my_glDeleteFramebuffers(1, &g_present_fbo);
 	my_glDeleteRenderbuffers(1, &g_present_color);
-	g_fbo = g_present_fbo = 0;
+	my_glDeleteRenderbuffers(1, &g_present_depth);
+	g_fbo = g_present_fbo = g_present_depth = 0;
+	g_hud_target = FALSE;
 }
 
 static void fbo_create(int w, int h)
@@ -2840,9 +3011,14 @@ static void fbo_create(int w, int h)
 		my_glGenRenderbuffers(1, &g_present_color);
 		my_glBindRenderbuffer(GL_RENDERBUFFER, g_present_color);
 		my_glRenderbufferStorageMultisample(GL_RENDERBUFFER, 0, GL_RGBA16F, w, h);
+		/* The HUD is drawn into it, and its gauges are 3D. */
+		my_glGenRenderbuffers(1, &g_present_depth);
+		my_glBindRenderbuffer(GL_RENDERBUFFER, g_present_depth);
+		my_glRenderbufferStorageMultisample(GL_RENDERBUFFER, 0, GL_DEPTH_COMPONENT24, w, h);
 		my_glBindRenderbuffer(GL_RENDERBUFFER, 0);
 		real_glBindFramebuffer(GL_FRAMEBUFFER, g_present_fbo);
 		my_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, g_present_color);
+		my_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_present_depth);
 		status = my_glCheckFramebufferStatus(GL_FRAMEBUFFER);
 	}
 
@@ -2887,8 +3063,9 @@ static void resolve_to_window(void)
 
 	if (scissor)
 		real_glDisable(GL_SCISSOR_TEST);
-	real_glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
-	if (g_present_fbo) {
+	/* After the lens and the HUD the picture is already single sampled there: one copy. */
+	real_glBindFramebuffer(GL_READ_FRAMEBUFFER, game_target());
+	if (g_present_fbo && !g_hud_target) {
 		real_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_present_fbo);
 		my_glBlitFramebuffer(0, 0, g_fbo_w, g_fbo_h, 0, 0, g_fbo_w, g_fbo_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		real_glBindFramebuffer(GL_READ_FRAMEBUFFER, g_present_fbo);
@@ -2931,6 +3108,8 @@ static void run_post(void)
 	s.fog_color = fog && fog->data ? fog->data : default_fog;
 	s.shadow_matrix = g_shadow_receiver_valid ? g_shadow_receiver : NULL;
 	s.shadow_near_matrix = g_shadow_receiver_valid ? g_shadow_receiver_near : NULL;
+	s.shadow_moving = g_shadow_receiver_valid && g_cache[0].moving_drawn;
+	s.shadow_near_moving = g_shadow_receiver_valid && g_cache[1].moving_drawn;
 	s.camera_height = g_camera_y - g_ground_y;
 	s.fog_amount = g_cfg_fog / 100.0f;
 	s.dof = g_cfg_dof / 100.0f;
@@ -2973,6 +3152,7 @@ static void run_post(void)
 	if (g_sprite_prog && g_loc_fog_amount[g_sprite_prog] >= 0)
 		my_glProgramUniform1f(g_sprite_prog, g_loc_fog_amount[g_sprite_prog], s.fog_amount);
 	post_run(&s);
+	prof_mark("game: particles");
 	g_post_state = s;
 	g_post_finish_due = TRUE;
 }
@@ -2989,7 +3169,24 @@ static void run_finish(void)
 	g_post_state.blend_src = g_blend_src;
 	g_post_state.blend_dst = g_blend_dst;
 	memcpy(g_post_state.viewport, g_vp, sizeof g_post_state.viewport);
-	post_finish(&g_post_state);
+	g_post_state.out_fbo = g_present_fbo;
+	if (!post_finish(&g_post_state))
+		return;
+	/* The HUD goes on the finished picture, with a clear depth buffer of its own. */
+	g_hud_target = TRUE;
+	{
+		GLboolean scissor = my_glIsEnabled(GL_SCISSOR_TEST);
+
+		real_glBindFramebuffer(GL_FRAMEBUFFER, g_present_fbo);
+		if (scissor)
+			real_glDisable(GL_SCISSOR_TEST);
+		real_glDepthMask(1);
+		real_glClear(GL_DEPTH_BUFFER_BIT);
+		real_glDepthMask(g_depth_mask);
+		if (scissor)
+			real_glEnable(GL_SCISSOR_TEST);
+	}
+	bind_current_fb();
 }
 
 /*
@@ -3033,6 +3230,7 @@ static void present(HDC dc)
 		run_post();
 	run_finish();
 
+	prof_mark("mod: to the window, panel");
 	if (g_fbo) {
 		resolve_to_window();
 		bind_current_fb();
@@ -3053,7 +3251,13 @@ static void present(HDC dc)
 		}
 		save_frame(w, h);
 	}
-	if (ui_is_open()) {
+	{
+		const char *const *lines;
+		int count = prof_lines(&lines);
+
+		ui_set_overlay(lines, count);
+	}
+	if (ui_is_open() || prof_enabled()) {
 		ui_state s;
 
 		s.program = g_cur_prog;
@@ -3076,6 +3280,7 @@ static void present(HDC dc)
 		if (err)
 			log_msg("glGetError %x at frame %u", err, g_frame);
 	}
+	prof_frame_end();
 }
 
 /* --- POV: the view, where it's seen from, and the screen it's seen on --- */
@@ -3422,6 +3627,7 @@ static const ui_item g_ui_items[] = {
 
 	TOGGLE(UI_TAB_DISPLAY, "Hide Game HUD", L"hide_hud", g_cfg_hide_hud, FALSE),
 	TOGGLE(UI_TAB_DISPLAY, "Hide Cursor in Race", L"hide_cursor", g_cfg_hide_cursor, FALSE),
+	TOGGLE(UI_TAB_DISPLAY, "Show Profiler", L"profile", g_cfg_profile, FALSE),
 	NAMED_CHOICE(UI_TAB_DISPLAY, "Shadow Quality", L"shadow_size", g_cfg_shadow_size, g_shadow_sizes, g_shadow_names, FALSE),
 	NAMED_CHOICE(UI_TAB_DISPLAY, "Cloud Quality", L"cloud_quality", g_cfg_cloud_quality, g_cloud_qualities, g_cloud_quality_names, FALSE),
 	CHOICE(UI_TAB_DISPLAY, "Antialiasing", L"msaa", g_cfg_msaa, g_msaa_levels),
@@ -3442,6 +3648,19 @@ static const ui_item g_ui_items[] = {
 	{ "View", NULL, UI_INFO, NULL, 0, 0, 0, NULL, 0, FALSE, NULL, UI_TAB_POV, UI_SHOW_ANGLES },
 	INFO(UI_TAB_POV, "Game's Own FOV"),
 };
+
+/* The profiler is a tool for working on the mod, so the panel offers it only with debug=1. */
+static ui_item g_ui_shown[sizeof g_ui_items / sizeof g_ui_items[0]];
+
+static int ui_items_shown(void)
+{
+	int i, n = 0;
+
+	for (i = 0; i < sizeof g_ui_items / sizeof g_ui_items[0]; i++)
+		if (g_cfg_debug || g_ui_items[i].value != &g_cfg_profile)
+			g_ui_shown[n++] = g_ui_items[i];
+	return n;
+}
 
 /* Sliders belong to the pack. The default pack's stay in the main section, where they always were. */
 static BOOL pack_is_default(void)
@@ -3679,7 +3898,8 @@ static void context_ready(HDC dc)
 	/* Not tied to g_fbo: starting with the mod off has none yet, and it can be turned on later. */
 	if (g_cfg_post && g_fbo_samples > 1)
 		post_init(real_wglGetProcAddress);
-	ui_init(real_wglGetProcAddress, g_ui_items, sizeof g_ui_items / sizeof g_ui_items[0]);
+	ui_init(real_wglGetProcAddress, g_ui_shown, ui_items_shown());
+	prof_init(real_wglGetProcAddress);
 	/* Setting up binds textures on units of the mod's own. The game binds its own wherever it left the unit. */
 	real_glActiveTexture(g_active_unit);
 }
@@ -3790,6 +4010,7 @@ HOOK(void, glEnable, (GLenum cap_))
 		/* The particles and billboards are in the scene now, the HUD isn't yet, and it keeps the game's view. */
 		pov_apply_all();
 		run_finish();
+		prof_mark("game: HUD");
 	}
 	real_glEnable(cap_);
 }
@@ -3913,6 +4134,7 @@ HOOK(BOOL, wglDeleteContext, (HGLRC rc))
 		sky_context_lost();
 		post_context_lost();
 		ui_context_lost();
+		prof_context_lost();
 	}
 	return real_wglDeleteContext(rc);
 }
@@ -4509,6 +4731,7 @@ static void load_live_settings(void)
 	g_cfg_dynamic_sky = ini_int(L"dynamic_sky", 1) != 0;
 	g_cfg_wet = pack_int(L"wet", 0);
 	g_cfg_hide_hud = ini_int(L"hide_hud", 0);
+	g_cfg_profile = ini_int(L"profile", 0);
 	g_cfg_hide_cursor = ini_int(L"hide_cursor", 1);
 	g_cfg_ui_key = ini_int(L"ui_key", VK_F8);
 	/*
@@ -4713,24 +4936,186 @@ static void shadow_pass_uniforms(GLuint prog, const float *projection, int pass)
 		my_glProgramUniform1i(prog, g_loc_shadow_pass[prog], pass);
 }
 
-#define REPLAY_STATE_ONLY -1
+/* One map to draw: where it is, the strip of it being drawn, and which casters go in. */
+enum { CASTERS_ALL, CASTERS_STILL, CASTERS_MOVING };
+
+typedef struct {
+	const float *light;	/* world to the map */
+	const float *from_view;	/* this frame's view space to the map */
+	float range;		/* game units from its centre to a side */
+	float y0, y1;		/* the strip drawn, in the map's -1 to 1 */
+	int casters;		/* CASTERS_ */
+	/*
+	 The sharp map drawn this frame, for the wide map's moving casters: what lies well inside
+	 it is only ever read from there, since a shadow falls where its caster is in the sun's view.
+	*/
+	const float *hole;
+	float hole_range;
+} shadow_pass;
+
+/*
+ Which model meshes move. Scenery draws a mesh in the same places every frame, so per mesh
+ (its VAO, index count and offset) the sum of where each draw puts it in the world, and which
+ way it turns, stays put; a bike, the gate or anything else the game moves changes it. The sum
+ is compared with where it was when last taken as still, not with the last frame: bikes idling
+ at the gate shake by about a hundredth of a unit a frame and stay within a couple of
+ hundredths, which a cached shadow can be off by; a bike that creeps or rides off goes past the
+ limit and is moving from then on. The limit is on the sum, so one bike riding off among
+ parked ones of the same model counts as fully as a bike alone. A frame that draws the mesh a
+ different number of times, because the view culled one, or after frames without it, says
+ nothing and starts the comparison again.
+ This only decides which map a mesh is drawn into: one taken for still is in the cache and
+ lags by up to two redraws, one taken for moving costs a draw every frame.
+*/
+#define MOVING_SLOTS 8192	/* a power of two */
+#define MOVING_FRAME_MAX 4096	/* meshes looked at a frame */
+#define MOVING_SHIFT 0.05	/* game units, about a sharp texel and a half */
+#define MOVING_TURN 0.005	/* of the model's x axis, a hundredth of a unit at two from its origin */
+
+typedef struct {
+	GLuint vao;
+	GLsizei count;
+	size_t indices;
+	unsigned frame;		/* the frame sum is from */
+	int n, anchor_n;
+	double sum[6], anchor[6];	/* world position, then the turn of the model's x axis; and when last still */
+	BOOL gap;		/* the frame before didn't draw it */
+	unsigned moving_until;
+	BOOL used;
+} moving_mesh;
+
+static moving_mesh *g_moving_meshes;
+static int g_moving_mesh_count;
+
+static moving_mesh *moving_find(GLuint vao, GLsizei count, size_t indices, BOOL add)
+{
+	unsigned h = vao * 2654435761u ^ (unsigned)count * 40503u ^ (unsigned)(indices >> 1) * 2246822519u;
+	int i;
+
+	if (!g_moving_meshes) {
+		if (!add || !(g_moving_meshes = calloc(MOVING_SLOTS, sizeof *g_moving_meshes)))
+			return NULL;
+	}
+	for (i = 0; i < MOVING_SLOTS; i++) {
+		moving_mesh *m = &g_moving_meshes[(h + i) & (MOVING_SLOTS - 1)];
+
+		if (!m->used) {
+			if (!add || g_moving_mesh_count >= MOVING_SLOTS * 3 / 4)
+				return NULL;
+			memset(m, 0, sizeof *m);
+			m->used = TRUE;
+			m->vao = vao;
+			m->count = count;
+			m->indices = indices;
+			g_moving_mesh_count++;
+			return m;
+		}
+		if (m->vao == vao && m->count == count && m->indices == indices)
+			return m;
+	}
+	return NULL;
+}
+
+static BOOL mesh_moving(GLuint vao, GLsizei count, size_t indices)
+{
+	moving_mesh *m = moving_find(vao, count, indices, FALSE);
+
+	return m && m->moving_until > g_frame;
+}
+
+/* Once a frame, from its recording, before the maps are drawn. */
+static void moving_scan(const unsigned char *stream, size_t used, GLuint prog, const float *inv_view)
+{
+	static moving_mesh *seen[MOVING_FRAME_MAX];
+	const float *model_view = NULL;
+	GLuint vao = 0;
+	size_t at = 0;
+	int n = 0, i, k;
+
+	/* A new track leaves old meshes behind: start over rather than fill up. */
+	if (g_moving_mesh_count >= MOVING_SLOTS * 3 / 4) {
+		memset(g_moving_meshes, 0, MOVING_SLOTS * sizeof *g_moving_meshes);
+		g_moving_mesh_count = 0;
+	}
+	while (at < used) {
+		const rec_cmd *c = (const rec_cmd *)(stream + at);
+		const float *f = (const float *)(c + 1);
+
+		at += sizeof *c + ((c->size + 7) & ~7);
+		if (c->type == REC_USEPROGRAM) {
+			prog = c->a;
+		} else if (c->type == REC_BINDVAO) {
+			vao = c->a;
+		} else if (prog == g_model_prog && c->type == REC_UNIFORMMAT4 && c->a == g_loc_mv[prog] && c->b == 1 && !c->c) {
+			model_view = f;
+		} else if (prog == g_model_prog && c->type == REC_DRAWELEMENTS && c->e == DRAW_STATIC && model_view) {
+			moving_mesh *m = moving_find(vao, c->b, c->ptr, TRUE);
+			float w[6], len;
+
+			if (!m)
+				continue;
+			if (m->frame != g_frame) {
+				if (n == MOVING_FRAME_MAX)
+					continue;
+				m->gap = m->frame + 1 != g_frame;
+				memset(m->sum, 0, sizeof m->sum);
+				m->n = 0;
+				m->frame = g_frame;
+				seen[n++] = m;
+			}
+			for (k = 0; k < 3; k++) {
+				w[k] = inv_view[k] * model_view[12] + inv_view[4 + k] * model_view[13] +
+				       inv_view[8 + k] * model_view[14] + inv_view[12 + k];
+				w[3 + k] = inv_view[k] * model_view[0] + inv_view[4 + k] * model_view[1] +
+					   inv_view[8 + k] * model_view[2];
+			}
+			/* The turn as a direction: a scaled copy of the same mesh is no movement. */
+			len = (float)sqrt(w[3] * w[3] + w[4] * w[4] + w[5] * w[5]);
+			if (len > 0.0f)
+				for (k = 3; k < 6; k++)
+					w[k] /= len;
+			for (k = 0; k < 6; k++)
+				m->sum[k] += w[k];
+			m->n++;
+		}
+	}
+	/* Float error in the game's matrices is about a thousandth of a unit a draw, under the per-draw allowance. */
+	for (i = 0; i < n; i++) {
+		moving_mesh *m = seen[i];
+		double moved = 0.0, turned = 0.0;
+
+		if (m->gap || m->n != m->anchor_n) {
+			memcpy(m->anchor, m->sum, sizeof m->anchor);
+			m->anchor_n = m->n;
+			continue;
+		}
+		for (k = 0; k < 3; k++) {
+			moved += fabs(m->sum[k] - m->anchor[k]);
+			turned += fabs(m->sum[3 + k] - m->anchor[3 + k]);
+		}
+		if (moved > MOVING_SHIFT + 0.001 * m->n || turned > MOVING_TURN + 0.0002 * m->n) {
+			m->moving_until = g_frame + MOVING_HOLD;
+			memcpy(m->anchor, m->sum, sizeof m->anchor);
+		}
+	}
+}
 
 /* Sideways on the map only: a block any way along the sun's line can still shade what's on it. */
-static BOOL terrain_block_on_map(int cascade, float x, float z, float scale)
+static BOOL terrain_block_on_map(const shadow_pass *pass, float x, float z, float scale)
 {
-	const float *m = g_light_matrix[cascade];
-	float range = cascade ? shadow_near_range() : (float)g_cfg_shadow_range;
+	const float *m = pass->light;
 	float cx = x + scale * 0.5f, cz = z + scale * 0.5f;
-	float reach = 1.0f + (scale * 0.71f + TERRAIN_HEIGHT_MARGIN) / range;
+	float reach = (scale * 0.71f + TERRAIN_HEIGHT_MARGIN) / pass->range;
+	float v = m[1] * cx + m[5] * g_camera_y + m[9] * cz + m[13];
 
-	return fabs(m[0] * cx + m[4] * g_camera_y + m[8] * cz + m[12]) <= reach &&
-	       fabs(m[1] * cx + m[5] * g_camera_y + m[9] * cz + m[13]) <= reach;
+	return fabs(m[0] * cx + m[4] * g_camera_y + m[8] * cz + m[12]) <= 1.0f + reach &&
+	       v >= pass->y0 - reach && v <= pass->y1 + reach;
 }
 
 /* Sideways only as well. The small extra keeps a caster at the edge for the shadow's soft samples. */
-static BOOL sphere_on_map(int cascade, const float *mv, const mesh_sphere *s)
+static BOOL sphere_on_map(const shadow_pass *pass, const float *mv, const mesh_sphere *s)
 {
-	const float *m = g_shadow_from_view[cascade];
+	const float *m = pass->from_view;
 	float x = mv[0] * s->x + mv[4] * s->y + mv[8] * s->z + mv[12];
 	float y = mv[1] * s->x + mv[5] * s->y + mv[9] * s->z + mv[13];
 	float z = mv[2] * s->x + mv[6] * s->y + mv[10] * s->z + mv[14];
@@ -4738,9 +5123,57 @@ static BOOL sphere_on_map(int cascade, const float *mv, const mesh_sphere *s)
 					 mv[4] * mv[4] + mv[5] * mv[5] + mv[6] * mv[6]),
 				     mv[8] * mv[8] + mv[9] * mv[9] + mv[10] * mv[10]));
 	float r = s->radius * grow;
+	float v = m[1] * x + m[5] * y + m[9] * z + m[13];
+	float reach_v = 0.02f + r * (float)sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
 
 	return fabs(m[0] * x + m[4] * y + m[8] * z + m[12]) <= 1.02f + r * (float)sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]) &&
-	       fabs(m[1] * x + m[5] * y + m[9] * z + m[13]) <= 1.02f + r * (float)sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+	       v >= pass->y0 - reach_v && v <= pass->y1 + reach_v;
+}
+
+/*
+ Inside the sharp map past the band where the two maps blend (4 units), with a unit to spare:
+ nothing there is read from the wide map.
+*/
+static BOOL sphere_in_hole(const shadow_pass *pass, const float *mv, const mesh_sphere *s)
+{
+	const float *m = pass->hole;
+	float x, y, z, u, v, grow, r;
+
+	if (!m)
+		return FALSE;
+	x = mv[0] * s->x + mv[4] * s->y + mv[8] * s->z + mv[12];
+	y = mv[1] * s->x + mv[5] * s->y + mv[9] * s->z + mv[13];
+	z = mv[2] * s->x + mv[6] * s->y + mv[10] * s->z + mv[14];
+	grow = (float)sqrt(max(max(mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2],
+				   mv[4] * mv[4] + mv[5] * mv[5] + mv[6] * mv[6]),
+			       mv[8] * mv[8] + mv[9] * mv[9] + mv[10] * mv[10]));
+	r = s->radius * grow;
+	u = m[0] * x + m[4] * y + m[8] * z + m[12];
+	v = m[1] * x + m[5] * y + m[9] * z + m[13];
+	return max(fabs(u), fabs(v)) + (r + 5.0f) / pass->hole_range < 1.0f;
+}
+
+/* A rider's bounds from its posed bones, whose centres are where u_bone_t puts them. */
+static void rider_sphere(mesh_sphere *s, const float *t, int bones)
+{
+	float d2 = 0.0f;
+	int b;
+
+	s->x = s->y = s->z = 0.0f;
+	for (b = 0; b < bones; b++) {
+		s->x += t[b * 3];
+		s->y += t[b * 3 + 1];
+		s->z += t[b * 3 + 2];
+	}
+	s->x /= bones;
+	s->y /= bones;
+	s->z /= bones;
+	for (b = 0; b < bones; b++) {
+		float dx = t[b * 3] - s->x, dy = t[b * 3 + 1] - s->y, dz = t[b * 3 + 2] - s->z;
+
+		d2 = max(d2, dx * dx + dy * dy + dz * dz);
+	}
+	s->radius = (float)sqrt(d2) + RIDER_RADIUS;
 }
 
 /*
@@ -4766,15 +5199,219 @@ static void draw_full_rider(GLenum mode, GLuint back)
 	real_glBindVertexArray(back);
 }
 
-static void replay_stream(const unsigned char *stream, size_t used, GLuint prog, GLuint vao, int cascade)
+/*
+ The replay's state changes are applied lazily: a program, VAO, 2D texture or uniform is only
+ sent to GL before a draw that is kept, and then only its latest value. A moving map keeps a few
+ hundred of the frame's thousands of draws, and a strip of a cache an eighth of them, but every
+ pass used to send all of the frame's state, which made the shadow passes the largest CPU cost
+ of a frame. Each replay ends with lazy_finish, so GL is left as if all of it had been sent.
+ What isn't tracked (buffers, attributes, other texture targets, uniforms past LAZY_LOCS or of
+ more programs than LAZY_PROGS) is sent at once, after the state it depends on.
+*/
+#define LAZY_UNITS 32
+#define LAZY_PROGS 8
+#define LAZY_LOCS 1024
+#define GL_TEXTURE_2D_TARGET 0x0DE1
+
+typedef struct {
+	GLuint prog;
+	const rec_cmd *pending[LAZY_LOCS];
+	short list[LAZY_LOCS];
+	int n;
+} lazy_prog;
+
+static struct {
+	GLuint prog, real_prog, vao, real_vao;
+	int unit, real_unit;
+	GLuint tex[LAZY_UNITS];
+	BOOL tex_dirty[LAZY_UNITS];
+	int dirty_units[LAZY_UNITS], dirty_n;
+	lazy_prog progs[LAZY_PROGS];
+	int progs_n;
+} g_lazy;
+
+static void uniform_send(const rec_cmd *c)
 {
-	BOOL state_only = cascade == REPLAY_STATE_ONLY;
+	const float *f = (const float *)(c + 1);
+
+	switch (c->type) {
+	case REC_UNIFORM1I: real_glUniform1i(c->a, c->b); break;
+	case REC_UNIFORM1F: real_glUniform1f(c->a, f[0]); break;
+	case REC_UNIFORM2FV: real_glUniform2fv(c->a, c->b, f); break;
+	case REC_UNIFORM3FV: real_glUniform3fv(c->a, c->b, f); break;
+	case REC_UNIFORM4FV: real_glUniform4fv(c->a, c->b, f); break;
+	case REC_UNIFORMMAT3: real_glUniformMatrix3fv(c->a, c->b, (GLboolean)c->c, f); break;
+	case REC_UNIFORMMAT4: real_glUniformMatrix4fv(c->a, c->b, (GLboolean)c->c, f); break;
+	}
+}
+
+/* What replay_map has just bound. Nothing else is known about GL yet. */
+static void lazy_begin(GLuint prog, GLuint vao)
+{
+	int i;
+
+	g_lazy.prog = g_lazy.real_prog = prog;
+	g_lazy.vao = g_lazy.real_vao = vao;
+	GLint active = GL_TEXTURE0;
+
+	my_glGetIntegerv(0x84E0 /* GL_ACTIVE_TEXTURE */, &active);
+	g_lazy.unit = g_lazy.real_unit = active - GL_TEXTURE0;
+	for (i = 0; i < g_lazy.dirty_n; i++)
+		g_lazy.tex_dirty[g_lazy.dirty_units[i]] = FALSE;
+	g_lazy.dirty_n = 0;
+	for (i = 0; i < g_lazy.progs_n; i++)
+		g_lazy.progs[i].prog = 0;
+	g_lazy.progs_n = 0;
+}
+
+static void lazy_program_now(void)
+{
+	if (g_lazy.real_prog != g_lazy.prog) {
+		real_glUseProgram(g_lazy.prog);
+		g_lazy.real_prog = g_lazy.prog;
+	}
+}
+
+static void lazy_vao_now(void)
+{
+	if (g_lazy.real_vao != g_lazy.vao) {
+		real_glBindVertexArray(g_lazy.vao);
+		g_lazy.real_vao = g_lazy.vao;
+	}
+}
+
+static void lazy_unit_now(int unit)
+{
+	if (unit >= 0 && g_lazy.real_unit != unit) {
+		real_glActiveTexture(GL_TEXTURE0 + unit);
+		g_lazy.real_unit = unit;
+	}
+}
+
+static void lazy_textures_now(void)
+{
+	int i;
+
+	for (i = 0; i < g_lazy.dirty_n; i++) {
+		int u = g_lazy.dirty_units[i];
+
+		lazy_unit_now(u);
+		real_glBindTexture(GL_TEXTURE_2D_TARGET, g_lazy.tex[u]);
+		g_lazy.tex_dirty[u] = FALSE;
+	}
+	g_lazy.dirty_n = 0;
+}
+
+static lazy_prog *lazy_prog_of(GLuint prog, BOOL add)
+{
+	int i;
+
+	for (i = 0; i < g_lazy.progs_n; i++)
+		if (g_lazy.progs[i].prog == prog)
+			return &g_lazy.progs[i];
+	if (!add || g_lazy.progs_n == LAZY_PROGS)
+		return NULL;
+	g_lazy.progs[g_lazy.progs_n].prog = prog;
+	g_lazy.progs[g_lazy.progs_n].n = 0;
+	return &g_lazy.progs[g_lazy.progs_n++];
+}
+
+static void lazy_uniforms_now(lazy_prog *p)
+{
+	int i;
+
+	if (!p || !p->n)
+		return;
+	lazy_program_now();
+	for (i = 0; i < p->n; i++) {
+		uniform_send(p->pending[p->list[i]]);
+		p->pending[p->list[i]] = NULL;
+	}
+	p->n = 0;
+}
+
+static void lazy_uniform(const rec_cmd *c)
+{
+	lazy_prog *p = c->a >= 0 && c->a < LAZY_LOCS ? lazy_prog_of(g_lazy.prog, TRUE) : NULL;
+
+	if (c->a < 0)
+		return;
+	if (!p) {
+		lazy_program_now();
+		uniform_send(c);
+		return;
+	}
+	if (!p->pending[c->a])
+		p->list[p->n++] = (short)c->a;
+	p->pending[c->a] = c;
+}
+
+static void lazy_bind_texture(GLenum target, GLuint tex)
+{
+	int u = g_lazy.unit;
+
+	if (target != GL_TEXTURE_2D_TARGET || u < 0 || u >= LAZY_UNITS) {
+		lazy_unit_now(u);
+		real_glBindTexture(target, tex);
+		return;
+	}
+	g_lazy.tex[u] = tex;
+	if (!g_lazy.tex_dirty[u]) {
+		g_lazy.tex_dirty[u] = TRUE;
+		g_lazy.dirty_units[g_lazy.dirty_n++] = u;
+	}
+}
+
+/* Before a kept draw: everything it reads. */
+static void lazy_draw_now(void)
+{
+	lazy_program_now();
+	lazy_vao_now();
+	lazy_textures_now();
+	lazy_uniforms_now(lazy_prog_of(g_lazy.prog, FALSE));
+}
+
+/* Everything still held back, so GL ends where sending all of it would have left it. */
+static void lazy_finish(void)
+{
+	int i;
+
+	lazy_textures_now();
+	for (i = 0; i < g_lazy.progs_n; i++) {
+		lazy_prog *p = &g_lazy.progs[i];
+
+		if (p->n) {
+			GLuint keep = g_lazy.prog;
+
+			g_lazy.prog = p->prog;
+			lazy_uniforms_now(p);
+			g_lazy.prog = keep;
+		}
+	}
+	lazy_program_now();
+	lazy_vao_now();
+	lazy_unit_now(g_lazy.unit);
+}
+
+static void replay_stream(const unsigned char *stream, size_t used, GLuint prog, GLuint vao, const shadow_pass *pass)
+{
+	BOOL state_only = !pass;
 	uni_entry *offset = prog_uniform(g_terrain_prog, "u_meshoffset"), *scale = prog_uniform(g_terrain_prog, "u_meshscale");
+	uni_entry *bone_t = prog_uniform(g_model_prog, "u_bone_t");
+	uni_entry *nbones = prog_uniform(g_model_prog, "u_nbones");
+	GLint bone_t_real = bone_t ? bone_t->real : -1;
+	GLint nbones_real = nbones ? nbones->real : -1;
+	int bones_used = 0;
+	const float *bones = NULL, *rider_bones = NULL;
+	int bone_count = 0;
+	mesh_sphere rider;
 	GLint offset_real = offset ? offset->real : -1, scale_real = scale ? scale->real : -1;
 	const float *block_offset = NULL, *model_view = NULL;
 	float block_scale = 0.0f;
 	BOOL trimmed = FALSE;
 	size_t at = 0;
+
+	lazy_begin(prog, vao);
 
 	while (at < used) {
 		const rec_cmd *c = (const rec_cmd *)(stream + at);
@@ -4782,16 +5419,44 @@ static void replay_stream(const unsigned char *stream, size_t used, GLuint prog,
 
 		at += sizeof *c + ((c->size + 7) & ~7);
 
-		if ((c->type == REC_DRAWELEMENTS || c->type == REC_DRAWRANGE) && state_only)
-			continue;
+		if (c->type == REC_DRAWELEMENTS || c->type == REC_DRAWRANGE) {
+			BOOL moving;
+
+			if (state_only)
+				continue;
+			/* The cache takes what stays put, the moving map the rest. */
+			if (pass->casters != CASTERS_ALL) {
+				moving = c->e == DRAW_DYNAMIC ||
+					 (c->e == DRAW_STATIC && prog == g_model_prog && c->type == REC_DRAWELEMENTS &&
+					  mesh_moving(vao, c->b, c->ptr));
+				if (moving != (pass->casters == CASTERS_MOVING))
+					continue;
+			}
+		}
 
 		/* Scenery is drawn for the view too, and little of it is near the near map. */
 		if (prog == g_model_prog) {
-			if (c->type == REC_UNIFORMMAT4 && c->a == g_loc_mv[prog] && c->b == 1 && !c->c)
+			if (c->type == REC_UNIFORMMAT4 && c->a == g_loc_mv[prog] && c->b == 1 && !c->c) {
 				model_view = f;
-			else if (c->type == REC_DRAWELEMENTS && c->e == DRAW_STATIC && c->size && model_view &&
-				 !sphere_on_map(cascade, model_view, (const mesh_sphere *)f))
-				continue;
+			} else if (c->type == REC_UNIFORM1I && c->a == nbones_real && nbones_real >= 0) {
+				bones_used = c->b;
+				rider_bones = NULL;
+			} else if (c->type == REC_UNIFORM3FV && c->a == bone_t_real && bone_t_real >= 0) {
+				bones = f;
+				bone_count = c->b;
+			} else if (c->type == REC_DRAWELEMENTS && c->e == DRAW_STATIC && c->size && model_view) {
+				if (!sphere_on_map(pass, model_view, (const mesh_sphere *)f) ||
+				    sphere_in_hole(pass, model_view, (const mesh_sphere *)f))
+					continue;
+			} else if (c->type == REC_DRAWELEMENTS && c->e == DRAW_DYNAMIC && model_view && bones && min(bone_count, bones_used) > 0) {
+				/* Riders were drawn into every map; most of a field is off the sharp one. */
+				if (rider_bones != bones) {
+					rider_sphere(&rider, bones, min(bone_count, bones_used));
+					rider_bones = bones;
+				}
+				if (!sphere_on_map(pass, model_view, &rider) || sphere_in_hole(pass, model_view, &rider))
+					continue;
+			}
 		}
 
 		/* The game draws terrain for its view, much of it off the shadow map's sides. */
@@ -4801,52 +5466,62 @@ static void replay_stream(const unsigned char *stream, size_t used, GLuint prog,
 			else if (c->type == REC_UNIFORM1F && c->a == scale_real)
 				block_scale = f[0];
 			else if ((c->type == REC_DRAWELEMENTS || c->type == REC_DRAWRANGE) && block_offset && block_scale > 0.0f &&
-				 !terrain_block_on_map(cascade, block_offset[0], block_offset[1], block_scale))
+				 !terrain_block_on_map(pass, block_offset[0], block_offset[1], block_scale))
 				continue;
 		}
 
 		switch (c->type) {
-		case REC_USEPROGRAM: prog = c->a; real_glUseProgram(prog); break;
-		case REC_ACTIVETEXTURE: real_glActiveTexture(c->a); break;
-		case REC_BINDTEXTURE: real_glBindTexture(c->a, c->b); break;
-		case REC_BINDVAO: vao = c->a; real_glBindVertexArray(vao); break;
-		case REC_BINDBUFFER: real_glBindBuffer(c->a, c->b); break;
+		case REC_USEPROGRAM: prog = g_lazy.prog = c->a; break;
+		case REC_ACTIVETEXTURE: g_lazy.unit = c->a - GL_TEXTURE0; break;
+		case REC_BINDTEXTURE: lazy_bind_texture(c->a, c->b); break;
+		case REC_BINDVAO: vao = g_lazy.vao = c->a; break;
+		/* These change the bound VAO or work through it. */
+		case REC_BINDBUFFER: lazy_vao_now(); real_glBindBuffer(c->a, c->b); break;
 		case REC_ATTRIBPOINTER:
+			lazy_vao_now();
 			real_glVertexAttribPointer(c->a, c->b, c->c, (GLboolean)c->d, c->e, (const void *)c->ptr);
 			break;
-		case REC_ENABLEATTRIB: real_glEnableVertexAttribArray(c->a); break;
-		case REC_DISABLEATTRIB: real_glDisableVertexAttribArray(c->a); break;
-		case REC_UNIFORM1I: real_glUniform1i(c->a, c->b); break;
-		case REC_UNIFORM1F: real_glUniform1f(c->a, f[0]); break;
-		case REC_UNIFORM2FV: real_glUniform2fv(c->a, c->b, f); break;
-		case REC_UNIFORM3FV: real_glUniform3fv(c->a, c->b, f); break;
-		case REC_UNIFORM4FV: real_glUniform4fv(c->a, c->b, f); break;
-		case REC_UNIFORMMAT3: real_glUniformMatrix3fv(c->a, c->b, (GLboolean)c->c, f); break;
+		case REC_ENABLEATTRIB: lazy_vao_now(); real_glEnableVertexAttribArray(c->a); break;
+		case REC_DISABLEATTRIB: lazy_vao_now(); real_glDisableVertexAttribArray(c->a); break;
+		case REC_UNIFORM1I:
+		case REC_UNIFORM1F:
+		case REC_UNIFORM2FV:
+		case REC_UNIFORM3FV:
+		case REC_UNIFORM4FV:
+		case REC_UNIFORMMAT3:
+			lazy_uniform(c);
+			break;
 		case REC_UNIFORMMAT4:
 			/* The sun matrix stands in for the game's projection during this pass. */
 			if (state_only || prog >= MAX_IDS || !g_prog_role[prog] || c->a != g_loc_proj[prog])
-				real_glUniformMatrix4fv(c->a, c->b, (GLboolean)c->c, f);
+				lazy_uniform(c);
 			break;
 		case REC_DRAWELEMENTS:
 			/* The trimmed rider's first draw becomes the whole full rider, and the rest of it is left out. */
 			if (c->d == 1)
 				trimmed = g_full_n && vao == g_trimmed_vao;
 			if (c->d && trimmed) {
-				if (c->d == 1)
+				if (c->d == 1) {
+					lazy_draw_now();
 					draw_full_rider(c->a, vao);
+				}
 			} else if (c->e) {
+				lazy_draw_now();
 				real_glDrawElements(c->a, c->b, c->c, (const void *)c->ptr);
 			}
 			break;
 		case REC_DRAWRANGE:
-			if (c->e)
+			if (c->e) {
+				lazy_draw_now();
 				real_glDrawRangeElements(c->a, c->d, *(const GLuint *)f, c->b, c->c, (const void *)c->ptr);
+			}
 			break;
 		}
 	}
+	lazy_finish();
 }
 
-static void draw_rigid(int cascade)
+static void draw_rigid(const shadow_pass *pass)
 {
 	uni_entry *mv = model_uniform("u_modelview"), *nb = model_uniform("u_nbones"), *tex = model_uniform("u_tex");
 	uni_entry *ambient = model_uniform("u_ambient");
@@ -4859,7 +5534,7 @@ static void draw_rigid(int cascade)
 	real_glUseProgram(g_model_prog);
 	if (nb->real >= 0)
 		real_glUniform1i(nb->real, 0);
-	my_glProgramUniformMatrix4fv(g_model_prog, g_loc_proj[g_model_prog], 1, 0, g_shadow_from_view[cascade]);
+	my_glProgramUniformMatrix4fv(g_model_prog, g_loc_proj[g_model_prog], 1, 0, pass->from_view);
 	real_glActiveTexture(GL_TEXTURE0 + unit);
 	real_glBindTexture(GL_TEXTURE_2D, g_white_tex);
 
@@ -4890,7 +5565,7 @@ static void draw_rigid(int cascade)
 	real_glBindTexture(GL_TEXTURE_2D, unit >= 0 && unit < 32 ? g_unit_tex[unit] : 0);
 }
 
-static void draw_terrain_fill(int cascade)
+static void draw_terrain_fill(const shadow_pass *pass)
 {
 	uni_entry *offset = prog_uniform(g_terrain_prog, "u_meshoffset"), *scale = prog_uniform(g_terrain_prog, "u_meshscale");
 	uni_entry *heights = prog_uniform(g_terrain_prog, "u_heights");
@@ -4908,7 +5583,7 @@ static void draw_terrain_fill(int cascade)
 		const terrain_block *b = &g_terrain_fill[i];
 		float block_offset[2];
 
-		if (!terrain_block_on_map(cascade, b->x, b->z, b->scale))
+		if (!terrain_block_on_map(pass, b->x, b->z, b->scale))
 			continue;
 		block_offset[0] = b->x;
 		block_offset[1] = b->z;
@@ -4924,42 +5599,113 @@ static void draw_terrain_fill(int cascade)
 	real_glBindTexture(GL_TEXTURE_2D, g_unit_tex[heights->value]);
 }
 
-static void replay_cascade(int cascade, const unsigned char *stream, size_t used, GLuint prog, GLuint vao)
+static void replay_map(GLuint fbo, int size, const shadow_pass *pass,
+		       const unsigned char *stream, size_t used, GLuint prog, GLuint vao)
 {
-	int size = cascade ? shadow_near_size() : g_cfg_shadow_size;
+	BOOL strip = pass->y0 > -1.0f || pass->y1 < 1.0f;
 
-	real_glBindFramebuffer(GL_FRAMEBUFFER, g_shadow_fbo[cascade]);
+	real_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 	real_glViewport(0, 0, size, size);
+	if (strip) {
+		int y0 = (int)((pass->y0 + 1.0f) * 0.5f * size + 0.5f), y1 = (int)((pass->y1 + 1.0f) * 0.5f * size + 0.5f);
+
+		real_glEnable(GL_SCISSOR_TEST);
+		my_glScissor(0, y0, size, y1 - y0);
+	}
 	real_glClear(GL_DEPTH_BUFFER_BIT);
 
-	shadow_pass_uniforms(g_terrain_prog, g_shadow_from_view[cascade], 1);
-	shadow_pass_uniforms(g_model_prog, g_shadow_from_view[cascade], 1);
+	shadow_pass_uniforms(g_terrain_prog, pass->from_view, 1);
+	shadow_pass_uniforms(g_model_prog, pass->from_view, 1);
 
 	real_glUseProgram(prog);
 	real_glBindVertexArray(vao);
-	replay_stream(stream, used, prog, vao, cascade);
-	draw_terrain_fill(cascade);
-	if (g_rigid_needed)
-		draw_rigid(cascade);
+	replay_stream(stream, used, prog, vao, pass);
+	if (pass->casters != CASTERS_MOVING)
+		draw_terrain_fill(pass);
+	/* The hidden parts are on the rider's own bike, deep inside the sharp map. */
+	if (g_rigid_needed && pass->casters != CASTERS_STILL && !pass->hole)
+		draw_rigid(pass);
+	if (strip)
+		real_glDisable(GL_SCISSOR_TEST);
 }
 
 /*
- Draws the map from one recording, then puts the game's state back: the same stream's
+ One map. Without a cache it is drawn whole, from everything. With one, a frame draws the still
+ casters into one strip of the spare (or into the whole map, when it was found out of place),
+ and every moving one into the moving map.
+*/
+static void replay_cached(int c, const unsigned char *stream, size_t used, GLuint prog, GLuint vao)
+{
+	map_cache *k = &g_cache[c];
+	int size = c ? shadow_near_size() : g_cfg_shadow_size;
+	shadow_pass pass;
+	float spare_from_view[16];
+
+	pass.light = g_light_matrix[c];
+	pass.from_view = g_shadow_from_view[c];
+	pass.range = c ? shadow_near_range() : (float)g_cfg_shadow_range;
+	pass.y0 = -1.0f;
+	pass.y1 = 1.0f;
+	pass.casters = CASTERS_ALL;
+	pass.hole = NULL;
+	pass.hole_range = shadow_near_range();
+	if (!k->on) {
+		replay_map(g_shadow_fbo[c], size, &pass, stream, used, prog, vao);
+		return;
+	}
+
+	pass.casters = CASTERS_STILL;
+	if (k->redraw) {
+		replay_map(g_shadow_fbo[c], size, &pass, stream, used, prog, vao);
+		k->valid = TRUE;
+	} else if (k->strip < k->strips) {
+		mat_mul(spare_from_view, k->spare_matrix, g_prev_inv_view);
+		pass.light = k->spare_matrix;
+		pass.from_view = spare_from_view;
+		pass.y0 = -1.0f + 2.0f * k->strip / k->strips;
+		pass.y1 = -1.0f + 2.0f * (k->strip + 1) / k->strips;
+		replay_map(k->spare_fbo, size, &pass, stream, used, prog, vao);
+		k->strip++;
+	}
+
+	prof_mark(c ? "shadow: sharp moving casters" : "shadow: wide moving casters");
+	pass.light = g_light_matrix[c];
+	pass.from_view = g_shadow_from_view[c];
+	pass.y0 = -1.0f;
+	pass.y1 = 1.0f;
+	pass.casters = CASTERS_MOVING;
+	/* The sharp map's moving casters are drawn this frame too, so the wide one can leave them out. */
+	if (!c && g_cache[1].on)
+		pass.hole = g_shadow_from_view[1];
+	replay_map(k->moving_fbo, k->moving_size, &pass, stream, used, prog, vao);
+	k->moving_drawn = TRUE;
+}
+
+/*
+ Draws the maps from one recording, then puts the game's state back: the same stream's
  state changes are replayed without its draws, so GL ends where the game left it.
 */
 static void shadow_replay(const unsigned char *stream, size_t used, GLuint prog, GLuint vao)
 {
 	GLboolean depth = my_glIsEnabled(GL_DEPTH_TEST), cull = my_glIsEnabled(GL_CULL_FACE);
-	GLboolean clamp = my_glIsEnabled(GL_DEPTH_CLAMP);
-	int c;
+	GLboolean clamp = my_glIsEnabled(GL_DEPTH_CLAMP), scissor = my_glIsEnabled(GL_SCISSOR_TEST);
+	GLint box[4];
 
+	my_glGetIntegerv(GL_SCISSOR_BOX, box);
 	real_glEnable(GL_DEPTH_TEST);
 	real_glDisable(GL_CULL_FACE);
+	real_glDisable(GL_SCISSOR_TEST);
 	/* Casters beyond the map's sunward end still shadow everything, so they're flattened onto it. */
 	real_glEnable(GL_DEPTH_CLAMP);
 	real_glDepthMask(1);
-	for (c = 0; c < SHADOW_CASCADES; c++)
-		replay_cascade(c, stream, used, prog, vao);
+
+	if (g_cache[0].on || g_cache[1].on)
+		moving_scan(stream, used, prog, g_prev_inv_view);
+	prof_mark("shadow: wide map");
+	replay_cached(0, stream, used, prog, vao);
+	prof_mark("shadow: sharp map");
+	replay_cached(1, stream, used, prog, vao);
+	prof_mark("shadow: restore state");
 
 	if (g_terrain_prog)
 		shadow_pass_uniforms(g_terrain_prog, g_proj_value[g_terrain_prog], 0);
@@ -4972,13 +5718,17 @@ static void shadow_replay(const unsigned char *stream, size_t used, GLuint prog,
 		real_glEnable(GL_CULL_FACE);
 	if (!clamp)
 		real_glDisable(GL_DEPTH_CLAMP);
+	if (my_glScissor)
+		my_glScissor(box[0], box[1], box[2], box[3]);
+	if (scissor)
+		real_glEnable(GL_SCISSOR_TEST);
 	real_glDepthMask(g_depth_mask);
 	real_glViewport(g_vp[0], g_vp[1], g_vp[2], g_vp[3]);
 	bind_current_fb();
 
 	real_glUseProgram(prog);
 	real_glBindVertexArray(vao);
-	replay_stream(stream, used, prog, vao, REPLAY_STATE_ONLY);
+	replay_stream(stream, used, prog, vao, NULL);
 	real_glUseProgram(g_cur_prog);
 	real_glBindVertexArray(g_cur_vao);
 	real_glActiveTexture(g_active_unit);
@@ -5043,6 +5793,11 @@ static void shadow_frame_end(void)
 		real_glActiveTexture(GL_TEXTURE0 + SHADOW_UNIT + c);
 		real_glBindTexture(GL_TEXTURE_2D, g_shadow_tex[c]);
 	}
+	for (c = 0; c < SHADOW_CASCADES; c++)
+		if (g_cache[c].moving_drawn) {
+			real_glActiveTexture(GL_TEXTURE0 + SHADOW_MOVING_UNIT + c);
+			real_glBindTexture(GL_TEXTURE_2D, g_cache[c].moving_tex);
+		}
 	real_glActiveTexture(g_active_unit);
 	if (!logged) {
 		logged = TRUE;
@@ -5090,13 +5845,13 @@ HOOK(GLint, glGetUniformLocation, (GLuint program, const GLchar *name))
 HOOK(void, glBindFramebuffer, (GLenum target, GLuint fb))
 {
 	g_binds++;
-	if (g_fbo && fb == g_fbo)
+	if (g_fbo && (fb == g_fbo || (g_present_fbo && fb == g_present_fbo)))
 		fb = 0;
 	g_cur_fb = fb;
 	cap("bindframebuffer %x %u", target, fb);
 	sprite_set_mode(g_sprite_phase);
 	alpha_to_coverage_update();
-	real_glBindFramebuffer(target, fb == 0 && g_fbo ? g_fbo : fb);
+	real_glBindFramebuffer(target, fb == 0 && g_fbo ? game_target() : fb);
 }
 
 HOOK(void, glFramebufferTexture2D, (GLenum target, GLenum attachment, GLenum textarget, GLuint tex, GLint level))
@@ -5260,6 +6015,8 @@ void hooks_init(void)
 	STATIC_MY(glIsEnabled);
 	STATIC_MY(glGetError);
 	STATIC_MY(glGenTextures);
+	STATIC_MY(glScissor);
+	STATIC_MY(glDeleteTextures);
 	STATIC_MY(glDrawBuffer);
 	STATIC_MY(glReadBuffer);
 	STATIC(glTexParameteri);
@@ -5331,6 +6088,7 @@ static void context_destroyed(HGLRC rc, const char *call)
 		sky_context_lost();
 		post_context_lost();
 		ui_context_lost();
+		prof_context_lost();
 	}
 }
 

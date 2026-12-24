@@ -54,6 +54,18 @@ void main()
 
 	tex = texture(u_tex, interp_texcoord);
 	alpha = u_ambient.a * tex.a;
+	/*
+	 The shadow map only needs the game's cut, first and on its own: at a low sun the sharp map
+	 sees tree crowns side on, many deep, and everything below was work for every one of them.
+	 Water and glass don't cast, or they shadow themselves and flicker, and anything under
+	 SOLID_ALPHA is also under the game's 0.75 or is one of those.
+	*/
+	if (u_shadow_pass != 0) {
+		if (alpha < SOLID_ALPHA)
+			discard;
+		f_fragcolor = vec4(0.0);
+		return;
+	}
 	change = fwidth(alpha);
 	cutout = change > CUTOUT_ALPHA_CHANGE;
 	/*
@@ -62,7 +74,7 @@ void main()
 	 mip level keeps them full. The shadow map keeps the game's own cut.
 	*/
 	gain = 1.0 + max(mip_level(u_tex, interp_texcoord), 0.0) * MIP_ALPHA_GAIN;
-	if (!cutout || u_shadow_pass != 0)
+	if (!cutout)
 		gain = 1.0;
 	cut = alpha * gain;
 	/*
@@ -78,15 +90,6 @@ void main()
 	 solid from 0.75 up, so only its edge thins it. Glass and water keep theirs.
 	*/
 	coverage = cutout ? edge : min(alpha, edge);
-	if (u_shadow_pass != 0) {
-		if (alpha < 0.75)
-			discard;
-		/* Water and glass don't cast, or they shadow themselves and flicker. */
-		if (alpha < SOLID_ALPHA)
-			discard;
-		f_fragcolor = vec4(0.0);
-		return;
-	}
 
 	light = normalize(u_light_position);
 
