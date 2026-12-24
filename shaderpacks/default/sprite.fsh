@@ -56,7 +56,9 @@ void main()
 		return;
 	}
 
-	color.rgb = apply_fog(color.rgb, u_fog_color, u_fog_density);
+	/* Particles in a race are fogged in scene light below, like the terrain behind them. */
+	if (u_sprite_mode != 2 || u_hdr == 0)
+		color.rgb = apply_fog(color.rgb, u_fog_color, u_fog_density);
 
 	if (u_sprite_mode == 1 && dot(u_sun_view, u_sun_view) > 0.0) {
 		/*
@@ -72,12 +74,38 @@ void main()
 		color.rgb *= painted_light();
 	} else if (u_sprite_mode == 2) {
 		/* Dust in shade shouldn't glow as if it were in the sun. */
-		float z = -u_projection[3][2] / (gl_FragCoord.z * 2.0 - 1.0 + u_projection[2][2]);
+		/*
+		 Camera Forward sends P * T(0, 0, dz), which leaves -dz in [3][3]: the depth is the
+		 moved camera's, and the shadow lookups want the game's view, dz further back.
+		*/
+		float dz = -u_projection[3][3];
+		float z = -(u_projection[3][2] - dz * u_projection[2][2]) / (gl_FragCoord.z * 2.0 - 1.0 + u_projection[2][2]);
 		vec2 ndc = gl_FragCoord.xy / u_screen.xy * 2.0 - 1.0;
-		vec3 pos = vec3(-ndc.x * z / u_projection[0][0], -ndc.y * z / u_projection[1][1], z);
+		vec3 pos = vec3(-ndc.x * z / u_projection[0][0], -ndc.y * z / u_projection[1][1], z - dz);
 
-		color.rgb *= (1.0 - u_ambient_loss) * PARTICLE_SHADE +
+		vec3 shade = (1.0 - u_ambient_loss) * PARTICLE_SHADE +
 			     light_tint() * (1.0 - PARTICLE_SHADE) * sun_shadow_fast(pos) * cloud_shadow(pos, u_sun_view);
+
+		/*
+		 The particle phase draws into the linear scene, before the lens finishes it: dust
+		 and the billboards of the crowd and distant trees. They used to land after the lens,
+		 on the finished picture, without its exposure and grading, darker than the scene.
+
+		 In a race the order is the terrain's: into scene light, shaded, fogged, hazed. Fogged
+		 and shaded in gamma, as the game's shader does, a billboard tree came out far darker
+		 than the slope behind it at the same distance: a gamma mix with bright fog undoes to
+		 much less fog than the same mix in scene light, the shade after it darkened the fog
+		 as well, and 0.55 in gamma is about a quarter in scene light.
+		*/
+		if (u_hdr != 0) {
+			/* The post pass has drawn its haze already, so they take their own. */
+			vec3 up = vec3(u_world_from_view[0][1], u_world_from_view[1][1], u_world_from_view[2][1]);
+
+			color.rgb = finish_color(scene_from_gamma(color.rgb) * shade, u_fog_color, u_fog_density);
+			color.rgb = air_haze(color.rgb, normalize(pos), length(pos), up, u_sun_view, u_fog_color);
+		} else {
+			color.rgb *= shade;
+		}
 	}
 
 	f_fragcolor = color;

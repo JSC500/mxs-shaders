@@ -77,6 +77,8 @@ Each shader pack remembers its own sliders. In the file, the default pack's are 
 | `contrast` | 25 | 0 to 100 | Darker shadows and brighter highlights |
 | `split_tone` | 25 | 0 to 100 | Cool shadows and warm highlights |
 | `shadow_strength` | 50 | 0 to 100 | Shadow Strength in the panel: the share of a pixel's colour a sun shadow takes away. 100 makes shade black. Above 0 the mod draws its own shadow and hides the shadows the track baked into its ground; at 0 the mod shades nothing at all - no sun shadow, no contact shadows, no ambient occlusion, so not even the dark under a tyre - and the track's baked shadows are what you see. Raise it where the sun is strong, lower it on a track whose shade is already bright |
+| `contact_strength` | 100 | 0 to 200 | Contact Shadows in the panel, saved per pack: how dark the fine shadows right where things touch the ground go. 0 turns them off. Shadow Strength 0 turns them off too |
+| `contact_size` | 100 | 0 to 200 | Contact Shadow Size in the panel, saved per pack: how far from a contact those shadows reach |
 | `bloom` | 50 | 0 to 200 | Glow around bright things, 0 turns it off |
 | `shadow_size` | 2048 | 512, 1024, 2048, 4096, 8192 | Shadow sharpness. Lower it on older GPUs: 512 uses a few MB of video memory for the wide shadow map where 8192 uses about 512 MB |
 | `msaa` | 8 | 0, 2, 4, 8 | Edge smoothing, 0 turns it off |
@@ -85,6 +87,11 @@ Each shader pack remembers its own sliders. In the file, the default pack's are 
 | `hide_hud` | 0 | 0 or 1 | Hides the game's HUD in races, such as the tachometer, pitboard, messages and chat. Menus with rows stay visible |
 | `hide_cursor` | 1 | 0 or 1 | Hides the mouse cursor while riding. It comes back in menus |
 | `ui_key` | 119 | Windows virtual key code, on Linux too | The key that opens the panel, 119 is F8. Panel Key in the panel sets it for you |
+| `pov_fov` | 0 | 0 to 160 | Field of View on the POV tab, in the game's own `fov` units. 0 keeps the game's |
+| `pov_forward` | 0 | -200 to 200 | Camera Forward: moves the camera along its view, in hundredths of a game unit, back below 0 |
+| `pov_screen_size` | 270 | 100 to 1000 | The screen's diagonal in tenths of an inch, 270 is 27". Used to bend the picture for a curved screen |
+| `pov_aspect` | 0 | 0, 1333, 1250, 1600, 1778, 2370, 2389, 3556 | The screen's width over its height in thousandths, 0 takes it from the game's window |
+| `pov_curve` | 0 | 0, 800, 1000, 1500, 1650, 1700, 1800, 1900, 2300, 2500, 3000, 3800, 4000 | The curve as monitors are rated, 1800 is 1800R. 0 is a flat screen, which isn't bent |
 
 `msaa` and `anisotropy` are capped at what your GPU supports. Higher values for the others still work but may look wrong. How far shadows reach is fixed: a shorter reach saved little frame rate and made shadows pop in close by, so an old `shadow_range` line is ignored.
 
@@ -100,6 +107,11 @@ For a PS1 style, download `psx-pack.zip` from the Releases page and extract the 
 
 The default look with Deband, Daltonize and DisplayDepth translated from ReShade. Download `iMotoWeatherPack-pack.zip` from the Releases page, extract the `iMotoWeatherPack` folder into `%LOCALAPPDATA%\MX Simulator\mxs-shaders\shaderpacks`, and pick it on the Shader Pack row of the F8 panel.
 
+### Field of view and camera
+
+The POV tab of the F8 panel sets the view while riding. **Field of View** is in the same units as the game's own `fov` (Game keeps the game's), and **Camera Forward** moves the camera along its view, back below 0, to see more of the bike. The HUD stays as it is. The game still uses its own `fov` to decide what to draw, so keep it at least as wide as Field of View: **Game's Own FOV** says when it isn't, or things at the edges of the screen go missing.
+
+For a curved screen, enter its diagonal, aspect ratio and curve rating, such as 1800R. The picture is then bent so straight lines stay straight from where you sit. That needs antialiasing on (`msaa` 2 or more). **View** shows the angle you see, and the eye distance at which it would match your screen exactly. Sitting that far away gives the true size and speed, but most players prefer a wider view. It assumes the game fills the screen and your eyes are level with its middle.
 ### Borderless fullscreen to avoid black screen when alt-tabbing (Windows)
 
 Set the game's video mode to windowed. With `borderless` on, which is the default, the window then covers the whole screen and the monitor stays on. Set it to 0 for a normal window.

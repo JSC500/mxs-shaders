@@ -224,6 +224,11 @@ static unsigned g_dynamic_draws;
 */
 static int g_cfg_post;
 static BOOL g_post_done;
+static float g_bend[6];		/* this frame's curve, see pov_curve */
+static post_state g_post_state;	/* what run_post had, for run_finish */
+static BOOL g_post_finish_due;
+
+static void run_finish(void);
 static GLuint g_cur_vao, g_cur_vbo, g_cur_ibo;
 static GLenum g_blend_src = 1, g_blend_dst;
 static float g_proj_value[MAX_IDS][16];
@@ -271,10 +276,13 @@ static BOOL g_cursor_hidden;
 static BOOL g_reload_requested, g_enabled_changed;	/* from the panel, done at the frame boundary */
 static int g_cfg_fog, g_cfg_parallax, g_cfg_motion_blur, g_cfg_dof, g_cfg_saturation, g_cfg_contrast, g_cfg_split_tone;
 static int g_cfg_hide_hud, g_cfg_hide_cursor, g_cfg_clock, g_cfg_ui_key, g_cfg_enabled;
+static int g_cfg_contact_strength, g_cfg_contact_size;
 static int g_cfg_shadow_strength, g_cfg_sharpen, g_cfg_texture_sharpness, g_cfg_bloom, g_cfg_lens_flare, g_cfg_goggles, g_cfg_sun_turn;
 static int g_cfg_sun_strength;
+static int g_cfg_pov_fov, g_cfg_pov_size, g_cfg_pov_aspect, g_cfg_pov_curve, g_cfg_pov_forward;	/* the POV tab, see pov_view */
 static int g_cfg_weather, g_cfg_weather_amount, g_cfg_wet, g_cfg_cloud_cover, g_cfg_cloud_quality;
 static GLint g_loc_cloud_cover[MAX_IDS];
+static GLint g_loc_camera_height[MAX_IDS], g_loc_fog_amount[MAX_IDS];
 static GLint g_loc_sun_strength[MAX_IDS], g_loc_sun_height[MAX_IDS], g_loc_baked_shadow[MAX_IDS];
 static float g_weather_time;	/* seconds since the first frame, for drifting clouds and falling rain */
 
@@ -505,6 +513,10 @@ static void program_refresh(GLuint program);
 static void sprite_set_mode(int mode);
 static void hdr_set(int on);
 static void time_of_day_apply(BOOL race);
+static BOOL pov_curve(float *curve);
+
+static void pov_apply_all(void);
+static void pov_post_fix(post_state *s, float *scene, float *receiver, float *receiver_near, float *world_from_view);
 static void terrain_frame_end(void);
 
 /* Saves the frame from GL, since desktop capture can't be trusted to see the game. */
@@ -561,7 +573,7 @@ static void frame_boundary(const char *source)
 	g_draws = g_clears = g_binds = g_programs = g_dynamic_draws = 0;
 	g_shadow_ready = g_shadow_frame && !g_rec_overflow;
 	g_shadow_frame = FALSE;
-	g_post_done = g_particle_phase = g_hud_phase = FALSE;
+	g_post_done = g_particle_phase = g_hud_phase = g_post_finish_due = FALSE;
 	g_hud_boxes_last = g_hud_boxes;
 	g_hud_boxes = 0;
 	g_sky_draws = 0;
@@ -572,6 +584,7 @@ static void frame_boundary(const char *source)
 	 linear scene. Menus don't, so a frame that wasn't 3D turns it off again.
 	*/
 	sprite_set_mode(g_shadow_ready ? SPRITE_SKY : SPRITE_NORMAL);
+	pov_apply_all();	/* the sky takes the FOV but not Camera Forward, see pov_wanted */
 	if (!g_shadow_ready) {
 		hdr_set(0);
 		time_of_day_apply(FALSE);
@@ -1354,6 +1367,7 @@ static void shadow_frame_start(const float *view)
 	memcpy(g_prev_inv_view, inv_view, sizeof g_prev_inv_view);
 	g_have_prev_cam = TRUE;
 	g_shadow_frame = TRUE;
+	pov_apply_all();	/* the sky is drawn: the rest of the scene takes Camera Forward */
 }
 
 /*
@@ -2889,7 +2903,8 @@ static void run_post(void)
 {
 	static const float default_fog[3] = { 0.8f, 0.85f, 0.9f };
 	uni_entry *fog = model_uniform("u_fog_color");
-	float sky_sun_view[3];
+	/* Kept for run_finish, which finishes this frame with the same state after the particles. */
+	static float sky_sun_view[3], scene[16], receiver[16], receiver_near[16], world_from_view[16];
 	post_state s;
 
 	g_post_done = TRUE;
@@ -2924,6 +2939,8 @@ static void run_post(void)
 	s.split_tone = g_cfg_split_tone / 100.0f;
 	s.sharpen = g_cfg_sharpen / 100.0f;
 	s.shadow_strength = g_cfg_shadow_strength / 100.0f;
+	s.contact_strength = g_cfg_contact_strength / 100.0f;
+	s.contact_size = g_cfg_contact_size / 100.0f;
 	s.bloom = g_cfg_bloom / 100.0f;
 	s.lens_flare = g_cfg_lens_flare / 100.0f;
 	s.goggles = g_cfg_goggles && g_frame_trimmed;
@@ -2940,13 +2957,38 @@ static void run_post(void)
 	s.sky_mask = g_sky_mask_valid && g_cfg_dynamic_sky ? g_sky_mask : 0;
 	s.sky_mask_view = g_cfg_sky_mask_view;
 	mat_mul(s.reproject, s.projection, g_view_step);
+	pov_post_fix(&s, scene, receiver, receiver_near, world_from_view);
+
+	s.curve = pov_curve(g_bend) ? g_bend : NULL;
 	s.program = g_cur_prog;
 	s.vao = g_cur_vao;
 	s.active_unit = g_active_unit;
 	s.blend_src = g_blend_src;
 	s.blend_dst = g_blend_dst;
 	memcpy(s.viewport, g_vp, sizeof s.viewport);
+	/* The billboards and dust drawn next take the same haze in sprite.fsh. */
+	if (g_sprite_prog && g_loc_camera_height[g_sprite_prog] >= 0)
+		my_glProgramUniform1f(g_sprite_prog, g_loc_camera_height[g_sprite_prog], s.camera_height);
+	if (g_sprite_prog && g_loc_fog_amount[g_sprite_prog] >= 0)
+		my_glProgramUniform1f(g_sprite_prog, g_loc_fog_amount[g_sprite_prog], s.fog_amount);
 	post_run(&s);
+	g_post_state = s;
+	g_post_finish_due = TRUE;
+}
+
+/* Once a frame, after the particles: the lens and the bend, see post_finish. */
+static void run_finish(void)
+{
+	if (!g_post_finish_due)
+		return;
+	g_post_finish_due = FALSE;
+	g_post_state.program = g_cur_prog;
+	g_post_state.vao = g_cur_vao;
+	g_post_state.active_unit = g_active_unit;
+	g_post_state.blend_src = g_blend_src;
+	g_post_state.blend_dst = g_blend_dst;
+	memcpy(g_post_state.viewport, g_vp, sizeof g_post_state.viewport);
+	post_finish(&g_post_state);
 }
 
 /*
@@ -2988,6 +3030,7 @@ static void present(HDC dc)
 	/* Should the HUD marker ever be missed, the effects still run, over the HUD. */
 	if (g_shadow_frame && !g_post_done)
 		run_post();
+	run_finish();
 
 	if (g_fbo) {
 		resolve_to_window();
@@ -3034,6 +3077,258 @@ static void present(HDC dc)
 	}
 }
 
+/* --- POV: the view, where it's seen from, and the screen it's seen on --- */
+
+/*
+ Field of View and Camera Forward change the game's view through the u_projection it
+ sends for its 3D draws: FOV scales it, in the game's own units, and Camera Forward
+ makes it P * T(0, 0, dz), which draws everything from dz further forward. Billboards
+ are geometry like the rest, so they follow. What must not change:
+ - the HUD, whose gauges are perspective draws too: it gets the game's own P again
+   once the HUD starts;
+ - the skybox, a box 1 unit around the camera: it takes the FOV but not the move;
+ - the game's own shaders, which see view space through u_modelview, not touched;
+ - post, which gets the scaled P without the move, and has everything that maps from
+   view space moved by T(0, 0, -dz) instead (pov_post_fix).
+ The game's own fov setting still decides what it culls, so a wider FOV here than
+ there loses things at the screen's edges, which the panel points out.
+
+ The game's fov is the width of a 4:3 picture: measured, fov 115 drew 99.3 degrees
+ high and 141.3 across at 3440x1441. Its vertical angle stays fixed, wider windows see more.
+
+ A curved screen bends the picture, so post_curve.fsh shows each point of the panel what
+ lies in its direction from the eye. The eye's distance isn't asked for, since the true
+ one gives a view too narrow to ride with: it is the distance at which the panel just
+ fills the view being drawn, so the bend fits whatever FOV is chosen. The game's window
+ is taken to fill the screen, and the eye to be level with its middle.
+*/
+#define POV_GAME_FOV_ASPECT (4.0f / 3.0f)	/* the game's fov is the width of this shape */
+#define POV_FOV_MIN 20
+
+typedef struct {
+	float w, h;		/* the panel in mm: width along its curve, height */
+	float radius;		/* mm, 0 is flat */
+	float distance;		/* mm from the eye to the panel's middle that the view matches */
+} pov_screen;
+
+static float g_pov_tan[2];		/* this frame's view, half extents as tangents, 0 until a race frame */
+static float g_pov_game_fov;		/* the game's own fov, from its projection */
+
+static float g_proj_game[MAX_IDS][16];		/* each program's projection as the game sent it */
+static float g_proj_sent[MAX_IDS][16];		/* and what it holds now */
+static BOOL g_proj_perspective[MAX_IDS];
+#define POV_MAX_PROGS 64
+static GLuint g_pov_progs[POV_MAX_PROGS];
+static int g_pov_prog_n;
+
+/* The 3D part of a race frame: menus and the HUD keep the game's view. */
+static BOOL pov_race(void)
+{
+	return g_cfg_enabled && (g_shadow_ready || g_shadow_frame) && !g_hud_phase;
+}
+
+/* Game units forward, 0 when nothing moves. */
+static float pov_offset(void)
+{
+	return g_cfg_pov_forward && pov_race() ? g_cfg_pov_forward / 100.0f : 0.0f;
+}
+
+static void mat_translate_z(float *m, float dz)
+{
+	memset(m, 0, 16 * sizeof *m);
+	m[0] = m[5] = m[10] = m[15] = 1.0f;
+	m[14] = dz;
+}
+
+/* The view to draw the scene with, before any move: the game's, scaled to the FOV setting. */
+static void pov_scene(const float *game, float *out)
+{
+	memcpy(out, game, 16 * sizeof *out);
+	if (g_cfg_pov_fov && pov_race() && game[5] > 0.0f) {
+		float fov = (float)max(g_cfg_pov_fov, POV_FOV_MIN);
+		float s = POV_GAME_FOV_ASPECT / (tanf(fov * 0.5f * RADIANS) * game[5]);
+
+		out[0] *= s;
+		out[5] *= s;
+	}
+}
+
+/* What a program's projection should be now. */
+static const float *pov_wanted(GLuint p, float *scratch)
+{
+	float dz = pov_offset();
+	int i;
+
+	if (!pov_race())
+		return g_proj_game[p];
+	pov_scene(g_proj_game[p], scratch);
+	if (dz != 0.0f && !(p == g_sprite_prog && g_sprite_phase == SPRITE_SKY)) {
+		for (i = 0; i < 4; i++)
+			scratch[12 + i] += dz * scratch[8 + i];
+	}
+	return scratch;
+}
+
+/*
+ The game may send a projection once and not every frame, so the start of the sky, the
+ terrain and the HUD, and any change of the settings, are sent to every program that has one.
+*/
+static void pov_apply_all(void)
+{
+	float m[16];
+	int i;
+
+	for (i = 0; i < g_pov_prog_n; i++) {
+		GLuint p = g_pov_progs[i];
+		const float *want;
+
+		if (!g_proj_perspective[p] || g_loc_proj[p] < 0)
+			continue;
+		want = pov_wanted(p, m);
+		if (!memcmp(want, g_proj_sent[p], sizeof g_proj_sent[p]))
+			continue;
+		memcpy(g_proj_sent[p], want, sizeof g_proj_sent[p]);
+		if (g_prog_role[p])
+			memcpy(g_proj_value[p], want, sizeof g_proj_value[p]);
+		my_glProgramUniformMatrix4fv(p, g_loc_proj[p], 1, 0, want);
+	}
+}
+
+/* From the glUniformMatrix4fv hook: the game's matrix in, the one to send out. */
+static const float *pov_filter(GLuint p, GLint real, GLsizei count, GLboolean transpose, const float *value, float *scratch)
+{
+	int i;
+
+	if (p >= MAX_IDS || real < 0 || real != g_loc_proj[p] || count != 1 || transpose)
+		return value;
+	/* Perspective only: the menus and the game's own framebuffer draws are flat. */
+	g_proj_perspective[p] = fabsf(value[11] + 1.0f) < 1e-4f && fabsf(value[15]) < 1e-4f && value[5] > 0.0f;
+	if (!g_proj_perspective[p])
+		return value;
+	memcpy(g_proj_game[p], value, sizeof g_proj_game[p]);
+	for (i = 0; i < g_pov_prog_n && g_pov_progs[i] != p; i++)
+		;
+	if (i == g_pov_prog_n && g_pov_prog_n < POV_MAX_PROGS)
+		g_pov_progs[g_pov_prog_n++] = p;
+	value = pov_wanted(p, scratch);
+	memcpy(g_proj_sent[p], value, sizeof g_proj_sent[p]);
+	return value;
+}
+
+/* A program relinked by a shader reload has lost its uniforms: the next pov_apply_all sends them again. */
+static void pov_program_forget(GLuint p)
+{
+	if (p < MAX_IDS)
+		memset(g_proj_sent[p], 0, sizeof g_proj_sent[p]);
+}
+
+/*
+ Post rebuilds positions from depth in the moved camera's view, so it gets the scene's P
+ without the move, and what maps from view space starts with T(0, 0, -dz), back to the
+ game's view. It also notes the frame's view for the bend and the panel.
+*/
+static void pov_post_fix(post_state *s, float *scene, float *receiver, float *receiver_near, float *world_from_view)
+{
+	float back[16], t[16];
+	float dz = pov_offset();
+	const float *game;
+
+	if (!g_terrain_prog)
+		return;
+	game = g_proj_game[g_terrain_prog];
+	if (game[5] <= 0.0f)
+		return;
+	pov_scene(game, scene);
+	s->projection = scene;
+	g_pov_tan[0] = 1.0f / scene[0];
+	g_pov_tan[1] = 1.0f / scene[5];
+	if (fabsf(2.0f * atanf(POV_GAME_FOV_ASPECT / game[5]) / RADIANS - g_pov_game_fov) > 0.05f) {
+		g_pov_game_fov = 2.0f * atanf(POV_GAME_FOV_ASPECT / game[5]) / RADIANS;
+		log_msg("pov: the game's fov is %.1f, %.1f deg across and %.1f high", g_pov_game_fov,
+			2.0f * atanf(1.0f / game[0]) / RADIANS, 2.0f * atanf(1.0f / game[5]) / RADIANS);
+	}
+	if (dz == 0.0f)
+		return;
+	mat_translate_z(back, -dz);
+	if (s->shadow_matrix) {
+		mat_mul(receiver, s->shadow_matrix, back);
+		mat_mul(receiver_near, s->shadow_near_matrix, back);
+		s->shadow_matrix = receiver;
+		s->shadow_near_matrix = receiver_near;
+	}
+	mat_mul(world_from_view, s->world_from_view, back);
+	s->world_from_view = world_from_view;
+	/* This frame's moved view to last frame's moved screen: the sent P, the step, then back. */
+	mat_mul(t, g_proj_value[g_terrain_prog], g_view_step);
+	mat_mul(s->reproject, t, back);
+}
+
+/*
+ The panel, and the eye distance at which it just fills a view of these half extents:
+ whichever of its width or height is tighter decides, the other is cropped a little.
+*/
+static BOOL pov_screen_fit(float tan_h, float tan_v, pov_screen *v)
+{
+	float diagonal = g_cfg_pov_size * 2.54f;	/* tenths of an inch to mm */
+	float aspect = g_cfg_pov_aspect > 0 ? g_cfg_pov_aspect / 1000.0f : tan_h / tan_v;
+	float half = 0.0f, x, sag = 0.0f;
+
+	if (tan_h <= 0.0f || tan_v <= 0.0f || g_cfg_pov_size <= 0)
+		return FALSE;
+	v->h = diagonal / sqrtf(1.0f + aspect * aspect);
+	v->w = v->h * aspect;
+	v->radius = (float)g_cfg_pov_curve;
+	x = v->w * 0.5f;
+	if (v->radius > 0.0f) {
+		/* The edges bend toward the eye: nearer than the middle, and less far out. */
+		half = min(v->w * 0.5f / v->radius, 1.5f);
+		x = v->radius * sinf(half);
+		sag = v->radius * (1.0f - cosf(half));
+	}
+	v->distance = max(x / tan_h, v->h * 0.5f / tan_v) + sag;
+	return TRUE;
+}
+
+/* For post: the curve to bend the view onto, or FALSE. */
+static BOOL pov_curve(float *curve)
+{
+	pov_screen v;
+
+	if (!g_cfg_enabled || !g_cfg_pov_curve || !pov_screen_fit(g_pov_tan[0], g_pov_tan[1], &v))
+		return FALSE;
+	curve[0] = v.w;
+	curve[1] = v.h;
+	curve[2] = v.radius;
+	curve[3] = v.distance;
+	curve[4] = g_pov_tan[0];
+	curve[5] = g_pov_tan[1];
+	return TRUE;
+}
+
+/* The info rows: the view and the eye distance it matches, and the game's own fov. */
+void ui_info_text(const ui_item *item, char *text, int size)
+{
+	pov_screen v;
+
+	if (g_pov_tan[0] <= 0.0f) {
+		strcpy_s(text, size, "Shown in a race");
+		return;
+	}
+	if (item->show == UI_SHOW_ANGLES) {
+		float across = 2.0f * atanf(g_pov_tan[0]) / RADIANS, high = 2.0f * atanf(g_pov_tan[1]) / RADIANS;
+
+		if (pov_screen_fit(g_pov_tan[0], g_pov_tan[1], &v))
+			sprintf_s(text, size, "%.0f x %.0f deg, true from %.0f cm", across, high, v.distance / 10.0f);
+		else
+			sprintf_s(text, size, "%.0f x %.0f deg", across, high);
+		return;
+	}
+	if (g_cfg_pov_fov && max(g_cfg_pov_fov, POV_FOV_MIN) > g_pov_game_fov + 0.5f)
+		sprintf_s(text, size, "%.0f: raise it to %d or the edges go missing", g_pov_game_fov, max(g_cfg_pov_fov, POV_FOV_MIN));
+	else
+		sprintf_s(text, size, "%.0f", g_pov_game_fov);
+}
+
 /* --- the settings panel --- */
 
 static const int g_shadow_sizes[] = { 512, 1024, 2048, 4096, 8192 };
@@ -3051,6 +3346,27 @@ static const char *const g_cloud_quality_names[] = { "Off", "Low", "Medium", "Hi
 #define NAMED_CHOICE(tab, label, key, var, list, names, restart) { label, key, UI_CHOICE, &var, 0, 0, 0, list, sizeof list / sizeof list[0], restart, names, tab }
 #define TOGGLE(tab, label, key, var, restart) { label, key, UI_TOGGLE, &var, 0, 0, 0, NULL, 0, restart, NULL, tab }
 #define CLOCK_SLIDER(tab, label, key, var, lo, hi) { label, key, UI_SLIDER, &var, lo, hi, 1, NULL, 0, FALSE, NULL, tab, UI_SHOW_CLOCK }
+#define SHOWN_SLIDER(tab, label, key, var, lo, hi, step, show) { label, key, UI_SLIDER, &var, lo, hi, step, NULL, 0, FALSE, NULL, tab, show }
+#define INFO(tab, label) { label, NULL, UI_INFO, NULL, 0, 0, 0, NULL, 0, FALSE, NULL, tab }
+
+/* The screen's width over its height, in thousandths. 21:9 is sold as two different shapes. */
+static const int g_pov_aspects[] = { 0, 1333, 1250, 1600, 1778, 2370, 2389, 3556 };
+static const char *const g_pov_aspect_names[] = { "Auto (Window)", "4:3", "5:4", "16:10", "16:9", "21:9 (2560x1080)", "21:9 (3440x1440)", "32:9" };
+/* Curved monitors are sold by their radius in mm, 1800R is 1800 mm. */
+static const int g_pov_curves[] = { 0, 800, 1000, 1500, 1650, 1700, 1800, 1900, 2300, 2500, 3000, 3800, 4000 };
+static const char *const g_pov_curve_names[] = { "Flat", "800R", "1000R", "1500R", "1650R", "1700R", "1800R", "1900R", "2300R",
+						 "2500R", "3000R", "3800R", "4000R" };
+
+/* A radius from the ini that isn't on the list, such as one saved by an older build, takes the closest rating. */
+static int pov_curve_nearest(int radius)
+{
+	int i, best = 0;
+
+	for (i = 1; i < (int)(sizeof g_pov_curves / sizeof g_pov_curves[0]); i++)
+		if (abs(g_pov_curves[i] - radius) < abs(g_pov_curves[best] - radius))
+			best = i;
+	return g_pov_curves[best];
+}
 
 /*
  Presets set only what costs frame time, the look stays the player's. Changing one of
@@ -3099,6 +3415,8 @@ static const ui_item g_ui_items[] = {
 	SLIDER(UI_TAB_WEATHER, "Sun Strength", L"sun_strength", g_cfg_sun_strength, 0, 400, 10),
 	/* How dark a sun shadow goes: the share of the pixel full shade takes away, 0 is no shadow. */
 	SLIDER(UI_TAB_WEATHER, "Shadow Strength", L"shadow_strength", g_cfg_shadow_strength, 0, 100, 5),
+	SLIDER(UI_TAB_WEATHER, "Contact Shadows", L"contact_strength", g_cfg_contact_strength, 0, 200, 5),
+	SLIDER(UI_TAB_WEATHER, "Contact Shadow Size", L"contact_size", g_cfg_contact_size, 0, 200, 5),
 
 	TOGGLE(UI_TAB_DISPLAY, "Hide Game HUD", L"hide_hud", g_cfg_hide_hud, FALSE),
 	TOGGLE(UI_TAB_DISPLAY, "Hide Cursor in Race", L"hide_cursor", g_cfg_hide_cursor, FALSE),
@@ -3109,6 +3427,18 @@ static const ui_item g_ui_items[] = {
 #ifdef _WIN32
 	TOGGLE(UI_TAB_DISPLAY, "Borderless Window", L"borderless", g_cfg_borderless, TRUE),
 #endif
+
+	/* The player's screen and seat, the same for every pack. */
+	/* The view, in the game's own fov units, 0 keeps the game's. */
+	SHOWN_SLIDER(UI_TAB_POV, "Field of View", L"pov_fov", g_cfg_pov_fov, 0, 160, 1, UI_SHOW_GAME),
+	/* Hundredths of a game unit, forward is positive. */
+	SHOWN_SLIDER(UI_TAB_POV, "Camera Forward", L"pov_forward", g_cfg_pov_forward, -200, 200, 5, UI_SHOW_HUNDREDTHS),
+	/* The screen, for the bend of a curved one: Flat leaves the picture as it is. */
+	SHOWN_SLIDER(UI_TAB_POV, "Screen Diagonal (inch)", L"pov_screen_size", g_cfg_pov_size, 100, 1000, 5, UI_SHOW_TENTHS),
+	NAMED_CHOICE(UI_TAB_POV, "Aspect Ratio", L"pov_aspect", g_cfg_pov_aspect, g_pov_aspects, g_pov_aspect_names, FALSE),
+	NAMED_CHOICE(UI_TAB_POV, "Curve", L"pov_curve", g_cfg_pov_curve, g_pov_curves, g_pov_curve_names, FALSE),
+	{ "View", NULL, UI_INFO, NULL, 0, 0, 0, NULL, 0, FALSE, NULL, UI_TAB_POV, UI_SHOW_ANGLES },
+	INFO(UI_TAB_POV, "Game's Own FOV"),
 };
 
 /* Sliders belong to the pack. The default pack's stay in the main section, where they always were. */
@@ -3130,7 +3460,9 @@ static void setting_write(const ui_item *item)
 {
 	wchar_t path[MAX_PATH], text[16], section[80] = L"mxs-shaders";
 
-	if (item->kind == UI_SLIDER)
+	if (!item->key)
+		return;
+	if (item->kind == UI_SLIDER && item->tab != UI_TAB_POV)
 		pack_section(section, 80);
 	log_path(path, L"mxs-shaders.ini");
 	swprintf_s(text, 16, L"%d", *item->value);
@@ -3453,6 +3785,9 @@ HOOK(void, glEnable, (GLenum cap_))
 		g_particle_phase = FALSE;
 		g_hud_phase = TRUE;
 		sprite_set_mode(SPRITE_NORMAL);
+		/* The particles and billboards are in the scene now, the HUD isn't yet, and it keeps the game's view. */
+		pov_apply_all();
+		run_finish();
 	}
 	real_glEnable(cap_);
 }
@@ -3867,6 +4202,7 @@ static void program_refresh(GLuint program)
 		const char *role = g_shader_role[g_prog_fs_id[program]];
 
 		g_loc_proj[program] = real_glGetUniformLocation(program, "u_projection");
+		pov_program_forget(program);
 		g_loc_mv[program] = real_glGetUniformLocation(program, "u_modelview");
 		g_loc_light[program] = real_glGetUniformLocation(program, "u_light_position");
 		g_loc_shadow_matrix[program] = real_glGetUniformLocation(program, "u_shadow_matrix");
@@ -3890,6 +4226,8 @@ static void program_refresh(GLuint program)
 		g_loc_weather[program] = real_glGetUniformLocation(program, "u_weather");
 		g_loc_weather_amount[program] = real_glGetUniformLocation(program, "u_weather_amount");
 		g_loc_cloud_cover[program] = real_glGetUniformLocation(program, "u_cloud_cover");
+		g_loc_camera_height[program] = real_glGetUniformLocation(program, "u_camera_height");
+		g_loc_fog_amount[program] = real_glGetUniformLocation(program, "u_fog_amount");
 		g_loc_sun_strength[program] = real_glGetUniformLocation(program, "u_sun_strength");
 		g_loc_sun_height[program] = real_glGetUniformLocation(program, "u_sun_height");
 		g_loc_baked_shadow[program] = real_glGetUniformLocation(program, "u_baked_shadow");
@@ -4056,6 +4394,22 @@ static int ini_int(const wchar_t *key, int fallback)
 	return fallback;
 }
 
+/* ini_int for a setting that can be below 0, which ini_int takes as missing. */
+#define INI_MISSING 0x7fffffff
+static int ini_signed(const wchar_t *key, int fallback)
+{
+	wchar_t path[MAX_PATH], text[16];
+	int value;
+
+	log_path(path, L"mxs-shaders.ini");
+	value = (int)GetPrivateProfileIntW(L"mxs-shaders", key, INI_MISSING, path);
+	if (value != INI_MISSING)
+		return value;
+	swprintf_s(text, 16, L"%d", fallback);
+	WritePrivateProfileStringW(L"mxs-shaders", key, text, path);
+	return fallback;
+}
+
 /* What the player chose for this pack, else what the pack's settings.ini suggests. */
 static int pack_int(const wchar_t *key, int fallback)
 {
@@ -4121,6 +4475,8 @@ static void load_live_settings(void)
 	g_cfg_contrast = pack_int(L"contrast", 25);
 	g_cfg_split_tone = pack_int(L"split_tone", 25);
 	g_cfg_shadow_strength = min(max(pack_int(L"shadow_strength", 50), 0), 100);
+	g_cfg_contact_strength = min(max(pack_int(L"contact_strength", 100), 0), 200);
+	g_cfg_contact_size = min(max(pack_int(L"contact_size", 100), 0), 200);
 	g_cfg_sharpen = pack_int(L"sharpen", 40);
 	g_cfg_texture_sharpness = pack_int(L"texture_sharpness", 5);
 	g_cfg_bloom = pack_int(L"bloom", 50);
@@ -4129,6 +4485,12 @@ static void load_live_settings(void)
 	/* The scale is doubled: 200 is the tuned sun, so 100, the default, is half of it. */
 	g_cfg_sun_strength = min(max(pack_int(L"sun_strength", 100), 0), 400);
 	g_cfg_goggles = ini_int(L"goggles", 0);
+	/* The view and the screen belong to the player, not the pack: the game's view, 27 inches, flat, until set. */
+	g_cfg_pov_fov = min(ini_int(L"pov_fov", 0), 160);
+	g_cfg_pov_size = min(max(ini_int(L"pov_screen_size", 270), 100), 1000);
+	g_cfg_pov_aspect = ini_int(L"pov_aspect", 0);
+	g_cfg_pov_curve = pov_curve_nearest(ini_int(L"pov_curve", 0));
+	g_cfg_pov_forward = min(max(ini_signed(L"pov_forward", 0), -200), 200);
 	g_cfg_weather = min(max(ini_int(L"weather", WEATHER_CLEAR), WEATHER_CLEAR), WEATHER_SNOW);
 	g_cfg_weather_amount = pack_int(L"weather_amount", 50);
 	/* Cloudy is Cloud Cover now: as much cloud as Cloudy gave, and no rain. */
@@ -4299,6 +4661,11 @@ HOOK(void, glUniformMatrix3fv, (GLint location, GLsizei count, GLboolean transpo
 HOOK(void, glUniformMatrix4fv, (GLint location, GLsizei count, GLboolean transpose, const float *value))
 {
 	GLuint p = g_cur_prog;
+	GLint real = p < MAX_IDS && location >= 0 && location < g_uni_count[p] ? g_uni[p][location].real : -1;
+	float pov[16];
+
+	/* Camera Forward moves the game's perspective, see pov_offset. */
+	value = pov_filter(p, real, count, transpose, value, pov);
 
 	location = uni_set(location, REC_UNIFORMMAT4, count, transpose, 0, value, count * 64);
 	rec(REC_UNIFORMMAT4, location, count, transpose, 0, 0, 0, value, count * 64);
@@ -5038,5 +5405,4 @@ void *hooks_glx_proc(const char *name, void *p)
 void *hooks_egl_proc(const char *name, void *p)
 {
 	return proc_wrapped(name, p, "eglGetProcAddress");
-}
 #endif

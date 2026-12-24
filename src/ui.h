@@ -2,9 +2,13 @@
 
 /* The in-game settings panel, styled after the game's own menus. */
 
-enum { UI_SLIDER, UI_CHOICE, UI_TOGGLE };
-enum { UI_SHOW_NUMBER, UI_SHOW_CLOCK };	/* a clock slider's 0 is "Track", then quarter hours from 00:00 */
-enum { UI_TAB_LOOK, UI_TAB_WEATHER, UI_TAB_DISPLAY, UI_TABS };
+enum { UI_SLIDER, UI_CHOICE, UI_TOGGLE, UI_INFO };	/* an info row shows ui_info_text, with nothing to change */
+enum { UI_SHOW_NUMBER, UI_SHOW_CLOCK,	/* a clock slider's 0 is "Track", then quarter hours from 00:00 */
+       UI_SHOW_TENTHS,			/* the value is tenths: 275 shows as 27.5 */
+       UI_SHOW_HUNDREDTHS,		/* the value is hundredths, signed: 25 shows as +0.25 */
+       UI_SHOW_GAME,			/* 0 shows as "Game" */
+       UI_SHOW_ANGLES };		/* an info row: the view and the eye distance it matches */
+enum { UI_TAB_LOOK, UI_TAB_WEATHER, UI_TAB_DISPLAY, UI_TAB_POV, UI_TABS };
 #define UI_TAB_TOP UI_TABS	/* not on a page: under the shader pack, always showing */
 
 typedef struct {
@@ -44,3 +48,4 @@ void ui_pack_changed(const wchar_t *name);
 void ui_key_changed(int key);
 void ui_enabled_changed(int enabled);
 void ui_reload_requested(void);
+void ui_info_text(const ui_item *item, char *text, int size);

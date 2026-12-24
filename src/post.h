@@ -32,6 +32,7 @@ typedef struct {
 	float fog_amount;		/* the fog setting, 1 is the pack's default */
 	float dof, saturation, contrast, split_tone;	/* the same for these */
 	float shadow_strength;		/* what full shade takes away, 1 at 100 */
+	float contact_strength, contact_size;	/* the contact shadow settings, 1 at 100 */
 	float sharpen, bloom, lens_flare;
 	int goggles;			/* the setting is on and the camera is first person */
 	float sun_moved;		/* 1 when the player moved the sun */
@@ -45,6 +46,11 @@ typedef struct {
 	float reproject[16];		/* this frame's view space to last frame's screen */
 	GLuint sky_mask;		/* the skybox's skyline around the horizon, 0 until it's known */
 	int sky_mask_view;		/* debugging: tint what the mask counts as sky */
+	/*
+	 A curved screen, NULL for a flat one: the panel's width along the curve and height,
+	 its radius and its distance from the eye in mm, then the flat view's half extents as tangents.
+	*/
+	const float *curve;
 	GLuint program, vao;
 	GLenum active_unit, blend_src, blend_dst;
 	GLint viewport[4];
@@ -54,6 +60,8 @@ void post_init(PROC (WINAPI *get_proc)(LPCSTR));
 void post_run(const post_state *s);
 void post_reload(void);
 BOOL post_ready(void);
+BOOL post_curve_ready(void);	/* the pack can bend the picture for a curved screen */
+void post_finish(const post_state *s);	/* after the particles, before the HUD: the lens, then the bend for a curved screen */
 GLuint post_sky_texture(void);	/* the clear sky in every direction, 0 until there is one */
 /* The last clouds drawn, 0 if there are none, with the view they were drawn from: world to view, and x and y scale. */
 GLuint post_cloud_texture(float *view_from_world, float *scale);

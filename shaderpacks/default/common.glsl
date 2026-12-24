@@ -137,24 +137,34 @@ uniform mat4 u_shadow_matrix, u_shadow_near_matrix;
 uniform int u_shadow_on;
 uniform int u_shadow_pass;	/* set while the mod renders the map: only depth matters */
 
+/*
+ Taps per lookup. The game's shaders run this many times a pixel, under foliage and
+ dust, so they keep 8; post_final.fsh, once a pixel, defines 16 before its include.
+*/
+#ifndef SHADOW_TAPS
+#define SHADOW_TAPS 8
+#endif
+
 float shadow_lookup(sampler2DShadow map, vec3 c, float radius, float bias)
 {
-	/* Rotated per pixel so banding turns into fine noise. */
-	const vec2 disk[8] = vec2[8](
-		vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696, 0.457), vec2(-0.203, 0.621),
-		vec2(0.962, -0.195), vec2(0.473, -0.480), vec2(0.519, 0.767), vec2(0.185, -0.893));
-	float angle, sum = 0.0;
-	vec2 r;
+	/*
+	 A spiral of taps spread evenly over the disk, turned per pixel by interleaved gradient
+	 noise. Thin casters such as the cables over the bar pad are narrower than a texel of
+	 the sharp map, so their whole shadow is penumbra: 8 taps from a fixed disk, turned by
+	 white noise, drew it as a coarse grain.
+	*/
+	const float golden = 2.39996323;
+	float turn = 2.0 * PI * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+	float sum = 0.0;
 	int i;
 
-	angle = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) * 2.0 * PI;
-	r = vec2(cos(angle), sin(angle));
-	for (i = 0; i < 8; i++) {
-		vec2 d = vec2(disk[i].x * r.x - disk[i].y * r.y, disk[i].x * r.y + disk[i].y * r.x);
+	for (i = 0; i < SHADOW_TAPS; i++) {
+		float r = sqrt((float(i) + 0.5) / float(SHADOW_TAPS));
+		float a = float(i) * golden + turn;
 
-		sum += texture(map, vec3(c.xy + d * radius, c.z - bias));
+		sum += texture(map, vec3(c.xy + vec2(cos(a), sin(a)) * r * radius, c.z - bias));
 	}
-	return sum / 8.0;
+	return sum / float(SHADOW_TAPS);
 }
 
 vec3 shadow_coord(mat4 matrix, vec3 pos)
@@ -434,4 +444,56 @@ vec3 sky_reflection(vec3 fog_color)
 {
 	return (u_hdr != 0 ? scene_from_gamma(fog_color) : to_linear(fog_color)) *
 	       (1.0 - u_ambient_loss) * mix(1.0, PUDDLE_GLOOM, weather_gloom());
+}
+
+/*
+ The haze of the air between the camera and a surface, which post_final.fsh draws over the
+ scene and sprite.fsh over the billboards and dust drawn after it: the crowd and the trees
+ on a far hill came out clear and dark against a hazy hill when only the post pass had it.
+ u_camera_height and u_fog_amount are the mod's, sent with the post pass.
+*/
+uniform float u_camera_height;	/* above the ground around the rider */
+uniform float u_fog_amount;	/* the fog setting in mxs-shaders.ini, 1 at 100 */
+
+/* Haze per game unit at ground level, thinning by e every FOG_HEIGHT units. */
+const float FOG_DENSITY = 0.0002;
+const float FOG_HEIGHT = 14.0;
+const float FOG_MAX_BRIGHT = 0.85;	/* gamma encoded, near white would undo to a huge value */
+const float FOG_MAX_DESCENT = 2.0;	/* in FOG_HEIGHTs, the air stops thickening below that */
+const vec3 SUN_SCATTER = vec3(1.0, 0.82, 0.6);
+const float FOG_SUN = 0.6;	/* how much the haze brightens toward the sun */
+
+/* Rain greys the haze and thickens it, snow whitens it. Gamma encoded like the game's fog. */
+const vec3 RAIN_FOG = vec3(0.55, 0.58, 0.62), SNOW_FOG = vec3(0.82, 0.85, 0.9);
+const float RAIN_HAZE = 3.0, SNOW_HAZE = 4.0;	/* times the haze, at full strength */
+
+vec3 weather_fog_color(vec3 fog_color)
+{
+	if (u_weather == WEATHER_SNOW)
+		return mix(fog_color, SNOW_FOG, u_weather_amount);
+	return mix(fog_color, RAIN_FOG, weather_gloom() * 0.8);
+}
+
+float weather_haze()
+{
+	if (u_weather == WEATHER_SNOW)
+		return mix(1.0, SNOW_HAZE, u_weather_amount);
+	if (u_weather >= WEATHER_RAIN)
+		return mix(1.0, RAIN_HAZE, u_weather_amount);
+	return 1.0;
+}
+
+/*
+ dir is the view ray, up and light in view space, dist in game units along the ray. Density
+ falls with height, so this is its exact integral along the ray.
+*/
+vec3 air_haze(vec3 c, vec3 dir, float dist, vec3 up, vec3 light, vec3 fog_color)
+{
+	float climb = max(dot(dir, normalize(up)) * dist / FOG_HEIGHT, -FOG_MAX_DESCENT);
+	float thinning = abs(climb) < 0.001 ? 1.0 : (1.0 - exp(-climb)) / climb;
+	float optical = FOG_DENSITY * u_fog_amount * weather_haze() * exp(-u_camera_height / FOG_HEIGHT) * dist * thinning;
+	float sun = pow(max(dot(dir, normalize(light)), 0.0), 8.0) * sun_through_clouds(light);
+
+	return mix(scene_from_gamma(min(weather_fog_color(fog_color), vec3(FOG_MAX_BRIGHT))) * (1.0 - u_ambient_loss) +
+		   SUN_SCATTER * light_tint() * sun * FOG_SUN, c, exp(-optical));
 }

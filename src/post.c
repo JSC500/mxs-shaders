@@ -163,8 +163,10 @@ static blitframebuffer_fn gl_BlitFramebuffer;
 static BOOL g_ready;
 static GLuint g_vao;
 static GLuint g_prog_ao, g_prog_blur, g_prog_down, g_prog_up, g_prog_final;
+static GLint g_blur_a, g_blur_b;
 static GLint g_blur_dir, g_blur_texel, g_down_first, g_down_texel, g_up_texel;
-static GLint g_ao_texel, g_ao_a, g_ao_b, g_ao_fx, g_ao_fy, g_ao_sun, g_ao_night;
+static GLint g_ao_texel, g_ao_a, g_ao_b, g_ao_fx, g_ao_fy, g_ao_sun, g_ao_night, g_ao_contact_size;
+static GLint g_final_contact_strength;
 
 static int g_w, g_h;
 static GLuint g_tex_color, g_tex_depth, g_fbo_resolve;
@@ -200,6 +202,10 @@ static GLint g_clouds_light, g_clouds_moon, g_clouds_prev_view, g_clouds_frame, 
 static GLint g_final_clouds_on, g_final_cloud_margin;
 static void release_clouds(void);
 static GLint g_sky_sun, g_sky_night;
+/* Bending the picture onto a curved screen: optional, so a pack without it still runs. */
+static GLuint g_prog_curve, g_tex_curve, g_fbo_curve;
+static GLint g_curve_screen, g_curve_radius, g_curve_distance, g_curve_tan;
+static void release_curve(void);
 static GLint g_final_sky_sun, g_final_moon, g_final_direct_loss, g_final_ambient_loss, g_final_light;
 
 /* The weather uniforms common.glsl declares, in the post programs that use them. */
@@ -566,12 +572,29 @@ static BOOL load_programs(void)
 	g_ao_fy = gl_GetUniformLocation(g_prog_ao, "u_fy");
 	g_ao_sun = gl_GetUniformLocation(g_prog_ao, "u_sun");
 	g_ao_night = gl_GetUniformLocation(g_prog_ao, "u_night");
+	g_ao_contact_size = gl_GetUniformLocation(g_prog_ao, "u_contact_size");
+	g_final_contact_strength = gl_GetUniformLocation(g_prog_final, "u_contact_strength");
 	g_blur_dir = gl_GetUniformLocation(g_prog_blur, "u_dir");
 	g_blur_texel = gl_GetUniformLocation(g_prog_blur, "u_texel");
+	g_blur_a = gl_GetUniformLocation(g_prog_blur, "u_proj_a");
+	g_blur_b = gl_GetUniformLocation(g_prog_blur, "u_proj_b");
 	g_down_first = gl_GetUniformLocation(g_prog_down, "u_first");
 	g_down_texel = gl_GetUniformLocation(g_prog_down, "u_texel");
 	g_up_texel = gl_GetUniformLocation(g_prog_up, "u_texel");
+
+	if (g_prog_curve)
+		gl_DeleteProgram(g_prog_curve);
+	g_prog_curve = program("post_curve.fsh");
+	g_curve_screen = gl_GetUniformLocation(g_prog_curve, "u_screen");
+	g_curve_radius = gl_GetUniformLocation(g_prog_curve, "u_radius");
+	g_curve_distance = gl_GetUniformLocation(g_prog_curve, "u_distance");
+	g_curve_tan = gl_GetUniformLocation(g_prog_curve, "u_tan");
 	return TRUE;
+}
+
+BOOL post_curve_ready(void)
+{
+	return g_ready && g_prog_curve != 0;
 }
 
 void post_reload(void)
@@ -621,12 +644,23 @@ static void release_targets(void)
 	gl_DeleteTextures(1, &g_tex_comp);
 	gl_DeleteFramebuffers(1, &g_fbo_sky);
 	gl_DeleteTextures(1, &g_tex_sky);
+	release_curve();
 	release_clouds();
 	gl_DeleteTextures(1, &g_tex_color);
 	gl_DeleteTextures(1, &g_tex_depth);
 	gl_DeleteTextures(2, g_tex_ao);
 	gl_DeleteTextures(BLOOM_LEVELS, g_tex_bloom);
 	g_fbo_resolve = 0;
+}
+
+/* Made only while a curved screen needs it: a whole frame of RGBA16F. */
+static void release_curve(void)
+{
+	if (!g_fbo_curve)
+		return;
+	gl_DeleteFramebuffers(1, &g_fbo_curve);
+	gl_DeleteTextures(1, &g_tex_curve);
+	g_fbo_curve = g_tex_curve = 0;
 }
 
 static BOOL create_targets(int w, int h)
@@ -701,11 +735,14 @@ static void pass_ao(const post_state *s)
 	gl_Uniform1f(g_ao_fy, s->projection[5]);
 	gl_Uniform3f(g_ao_sun, s->sun_view[0], s->sun_view[1], s->sun_view[2]);
 	gl_Uniform1f(g_ao_night, s->night);
+	gl_Uniform1f(g_ao_contact_size, s->contact_size);
 	fullscreen();
 
 	/* Blur across then down, keeping the result in g_tex_ao[0]. */
 	gl_UseProgram(g_prog_blur);
 	gl_Uniform2f(g_blur_texel, 2.0f / g_w, 2.0f / g_h);
+	gl_Uniform1f(g_blur_a, s->projection[10]);
+	gl_Uniform1f(g_blur_b, s->projection[14]);
 
 	gl_BindFramebuffer(GL_FRAMEBUFFER, g_fbo_ao[1]);
 	bind_unit(UNIT_SRC, g_tex_ao[0]);
@@ -737,6 +774,8 @@ static void pass_shafts(const post_state *s)
 	/* The same depth-aware blur as AO, across then down. */
 	gl_UseProgram(g_prog_blur);
 	gl_Uniform2f(g_blur_texel, 2.0f / g_w, 2.0f / g_h);
+	gl_Uniform1f(g_blur_a, s->projection[10]);
+	gl_Uniform1f(g_blur_b, s->projection[14]);
 
 	gl_BindFramebuffer(GL_FRAMEBUFFER, g_fbo_shafts[1]);
 	bind_unit(UNIT_SRC, g_tex_shafts[0]);
@@ -950,7 +989,8 @@ void post_run(const post_state *s)
 	bind_unit(UNIT_AO, g_tex_ao[0]);
 	bind_unit(UNIT_BLOOM, g_tex_bloom[0]);
 	bind_unit(UNIT_SHAFTS, g_tex_shafts[0]);
-	gl_BindFramebuffer(GL_FRAMEBUFFER, g_fbo_comp);
+	/* Back into the scene, still linear: the particle phase draws over it before the lens. */
+	gl_BindFramebuffer(GL_FRAMEBUFFER, s->scene_fbo);
 	gl_Viewport(0, 0, g_w, g_h);
 	gl_UseProgram(g_prog_final);
 	gl_Uniform1f(g_final_a, s->projection[10]);
@@ -973,6 +1013,7 @@ void post_run(const post_state *s)
 	gl_Uniform1f(g_final_sharpen, s->sharpen);
 	gl_Uniform1f(g_final_bloom, s->bloom);
 	gl_Uniform1f(g_final_shadow_strength, s->shadow_strength);
+	gl_Uniform1f(g_final_contact_strength, s->contact_strength);
 	gl_Uniform1i(g_final_shadow_on, s->shadow_matrix != NULL ? 1 : 0);
 	if (s->shadow_matrix) {
 		gl_UniformMatrix4fv(g_final_shadow, 1, 0, s->shadow_matrix);
@@ -985,8 +1026,62 @@ void post_run(const post_state *s)
 	weather_send(&g_final_weather, s);
 	fullscreen();
 
+restore:
+	gl_BindFramebuffer(GL_FRAMEBUFFER, s->scene_fbo);
+	gl_UseProgram(s->program);
+	gl_BindVertexArray(s->vao);
+	gl_ActiveTexture(s->active_unit);
+	gl_Viewport(s->viewport[0], s->viewport[1], s->viewport[2], s->viewport[3]);
+	gl_BlendFunc(s->blend_src, s->blend_dst);
+	if (blend)
+		gl_Enable(GL_BLEND);
+	if (depth)
+		gl_Enable(GL_DEPTH_TEST);
+	if (cull)
+		gl_Enable(GL_CULL_FACE);
+	if (scissor)
+		gl_Enable(GL_SCISSOR_TEST);
+}
+
+/*
+ The second half of post, where the HUD starts: the lens (exposure, grading, motion
+ blur, depth of field, flare, tone mapping), then the bend for a curved screen. The
+ game's particle phase lies between post_run and this: dust, and the billboards that
+ draw the crowd and many distant trees. They are drawn into the linear scene post_run
+ left, in its light (sprite.fsh), so the lens finishes them with everything else. With
+ the lens in post_run they landed on the finished picture as the game drew them, dark
+ and ungraded against the scene, and a bend there left them unbent on a bent scene.
+ s must be the state post_run had this frame, with the state to put back updated.
+*/
+void post_finish(const post_state *s)
+{
+	GLboolean blend, depth, cull, scissor;
+
+	if (!g_ready || !g_fbo_resolve || s->w != g_w || s->h != g_h)
+		return;
+
+	blend = gl_IsEnabled(GL_BLEND);
+	depth = gl_IsEnabled(GL_DEPTH_TEST);
+	cull = gl_IsEnabled(GL_CULL_FACE);
+	scissor = gl_IsEnabled(GL_SCISSOR_TEST);
+	gl_Disable(GL_BLEND);
+	gl_Disable(GL_DEPTH_TEST);
+	gl_Disable(GL_CULL_FACE);
+	gl_Disable(GL_SCISSOR_TEST);
+	gl_BindVertexArray(g_vao);
+	gl_Viewport(0, 0, g_w, g_h);
+
+	/* The scene is multisampled: resolve it, particles and all, for the lens to read. */
+	gl_BindFramebuffer(GL_READ_FRAMEBUFFER, s->scene_fbo);
+	gl_BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_fbo_comp);
+	gl_BlitFramebuffer(0, 0, g_w, g_h, 0, 0, g_w, g_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
 	gl_BindFramebuffer(GL_FRAMEBUFFER, s->scene_fbo);
 	bind_unit(UNIT_SRC, g_tex_comp);
+	bind_unit(UNIT_COLOR, g_tex_color);
+	bind_unit(UNIT_DEPTH, g_tex_depth);
+	bind_unit(UNIT_EXPOSURE, g_tex_exposure[g_exposure_write]);
+	bind_unit(UNIT_BLOOM, g_tex_bloom[0]);
 	gl_UseProgram(g_prog_lens);
 	gl_Uniform1f(g_lens_a, s->projection[10]);
 	gl_Uniform1f(g_lens_b, s->projection[14]);
@@ -1009,7 +1104,28 @@ void post_run(const post_state *s)
 	weather_send(&g_lens_weather, s);
 	fullscreen();
 
-restore:
+	if (s->curve && g_prog_curve) {
+		if (!g_fbo_curve) {
+			gl_ActiveTexture(GL_TEXTURE0 + UNIT_SRC);
+			g_tex_curve = new_texture(GL_RGBA16F, GL_RGBA, GL_FLOAT, g_w, g_h, GL_LINEAR);
+			g_fbo_curve = new_fbo(g_tex_curve);
+		}
+		gl_BindFramebuffer(GL_READ_FRAMEBUFFER, s->scene_fbo);
+		gl_BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_fbo_curve);
+		gl_BlitFramebuffer(0, 0, g_w, g_h, 0, 0, g_w, g_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+		gl_BindFramebuffer(GL_FRAMEBUFFER, s->scene_fbo);
+		bind_unit(UNIT_SRC, g_tex_curve);
+		gl_UseProgram(g_prog_curve);
+		gl_Uniform2f(g_curve_screen, s->curve[0], s->curve[1]);
+		gl_Uniform1f(g_curve_radius, s->curve[2]);
+		gl_Uniform1f(g_curve_distance, s->curve[3]);
+		gl_Uniform2f(g_curve_tan, s->curve[4], s->curve[5]);
+		fullscreen();
+	} else {
+		release_curve();
+	}
+
 	gl_BindFramebuffer(GL_FRAMEBUFFER, s->scene_fbo);
 	gl_UseProgram(s->program);
 	gl_BindVertexArray(s->vao);
@@ -1032,6 +1148,8 @@ void post_context_lost(void)
 	g_fbo_resolve = 0;
 	g_w = g_h = 0;
 	g_sky_drawn = FALSE;
+	g_fbo_curve = g_tex_curve = 0;
+	g_prog_curve = 0;
 	g_fbo_clouds[0] = g_fbo_clouds[1] = 0;
 	g_cloud_w = g_cloud_h = 0;
 	g_clouds_drawn = FALSE;

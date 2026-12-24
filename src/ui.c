@@ -117,7 +117,7 @@ static int g_dragging = -1;
 static wchar_t g_packs[MAX_PACKS][64];
 static int g_pack_count;
 
-static const char *const g_tab_names[UI_TABS] = { "Look", "Sun & Weather", "Display" };
+static const char *const g_tab_names[UI_TABS] = { "Look", "Sun & Weather", "Display", "POV" };
 static int g_tab;		/* the page showing, kept while the game runs */
 static int g_tab_rows;		/* the longest page, which sets the row height */
 static int g_top_rows;		/* rows under the shader pack, on every page */
@@ -692,12 +692,19 @@ static void item_row(int index, float x, float y, float label_w, float value_w, 
 	const ui_item *it = &g_items[index];
 	BOOL hover = inside(mx, my, x, y, label_w + value_w, row);
 	BOOL active = g_dragging == index || (hover && g_dragging < 0);
-	char value[32];
+	char value[96];
 
 	label_box(x, y, label_w, row);
 	text(x + row * 0.2f, y, row, it->label, TEXT_LIGHT);
 	if (it->restart)
 		text(x + row * 0.2f + text_width(it->label), y, row, "*", ASTERISK);
+
+	if (it->kind == UI_INFO) {
+		ui_info_text(it, value, sizeof value);
+		label_box(x + label_w, y, value_w, row);
+		text(x + label_w + row * 0.2f, y, row, value, TEXT_LIGHT);
+		return;
+	}
 
 	if (it->kind == UI_SLIDER) {
 		/* Wide enough for a clock slider's words, the same for all so the bars line up. */
@@ -720,6 +727,12 @@ static void item_row(int index, float x, float y, float label_w, float value_w, 
 			strcpy_s(value, sizeof value, "Track");
 		else if (it->show == UI_SHOW_CLOCK)
 			sprintf_s(value, sizeof value, "%02d:%02d", (*it->value - 1) / 4, (*it->value - 1) % 4 * 15);
+		else if (it->show == UI_SHOW_TENTHS)
+			sprintf_s(value, sizeof value, "%d.%d", *it->value / 10, *it->value % 10);
+		else if (it->show == UI_SHOW_GAME && *it->value <= 0)
+			strcpy_s(value, sizeof value, "Game");
+		else if (it->show == UI_SHOW_HUNDREDTHS)
+			sprintf_s(value, sizeof value, "%c%d.%02d", *it->value < 0 ? '-' : '+', abs(*it->value) / 100, abs(*it->value) % 100);
 		else
 			sprintf_s(value, sizeof value, "%d", *it->value);
 		text(x + label_w + number_w - text_width(value) - row * 0.2f, y, row, value, TEXT_LIGHT);

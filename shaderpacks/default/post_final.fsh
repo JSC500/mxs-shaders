@@ -7,10 +7,9 @@ out vec4 f_color;
 
 uniform sampler2D u_color, u_ao, u_bloom, u_depth, u_shafts;
 uniform float u_proj_a, u_proj_b, u_fx, u_fy;
-uniform float u_camera_height;	/* above the ground around the rider */
-uniform float u_fog_amount;	/* the fog setting in mxs-shaders.ini, 1 at 100 */
 uniform float u_sharpen, u_bloom_amount;	/* the settings, 1 at 100 */
 uniform float u_shadow_strength;	/* how dark a sun shadow goes, 1 at 100 */
+uniform float u_contact_strength;	/* the Contact Shadows setting, 1 at 100 */
 uniform vec3 u_up, u_sun, u_fog_color;	/* u_sun is where the sun really is, in view space */
 uniform vec3 u_light;		/* the light the scene is shaded with, the moon at night, in view space */
 uniform int u_sky_mask_on;	/* 0 until the skybox has been read */
@@ -19,23 +18,16 @@ uniform vec3 u_moon;		/* world space, below the horizon too */
 uniform int u_clouds_on;	/* post_clouds.fsh drew this frame's clouds, the sky already has them */
 uniform float u_cloud_margin;	/* how much wider than the screen they were drawn */
 
+/* Once a pixel here, so the sun shadow can afford a smoother filter than the game's shaders. */
+#define SHADOW_TAPS 16
 #include "common.glsl"
 #include "sky.glsl"
 
 const float AO_STRENGTH = 0.85;
 const float CONTACT_STRENGTH = 0.6;
 const float BLOOM_STRENGTH = 0.12;
-
-
-/* Haze per game unit at ground level, thinning by e every FOG_HEIGHT units. */
-const float FOG_DENSITY = 0.0002;
-const float FOG_HEIGHT = 14.0;
 const float SKY_DISTANCE = 900.0;	/* how much air a ray to the sky goes through */
-const float FOG_MAX_BRIGHT = 0.85;	/* gamma encoded, near white would undo to a huge value */
-const float FOG_MAX_DESCENT = 2.0;	/* in FOG_HEIGHTs, the air stops thickening below that */
 
-const vec3 SUN_SCATTER = vec3(1.0, 0.82, 0.6);
-const float FOG_SUN = 0.6;	/* how much the haze brightens toward the sun */
 const float SHAFT_STRENGTH = 0.35;
 const float SHAFT_AMBIENT = 0.12;	/* beams away from the sun, nearly invisible */
 
@@ -60,9 +52,6 @@ vec3 sharpen(vec3 c)
 	return max((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0));
 }
 
-/* Rain greys the haze and thickens it, snow whitens it. Gamma encoded like the game's fog. */
-const vec3 RAIN_FOG = vec3(0.55, 0.58, 0.62), SNOW_FOG = vec3(0.82, 0.85, 0.9);
-const float RAIN_HAZE = 3.0, SNOW_HAZE = 4.0;	/* times the haze, at full strength */
 
 const float STAR_GRID = 350.0;		/* cells per radian */
 const float STAR_DENSITY = 0.004;	/* of the cells that hold a star */
@@ -77,21 +66,7 @@ const float RAIN_SPEED = 55.0, SNOW_SPEED = 3.0;	/* units per second */
 const float RAIN_SLANT = 0.12;
 const vec3 RAIN_LIGHT = vec3(0.12), SNOW_FLAKE = vec3(0.9);
 
-vec3 weather_fog_color()
-{
-	if (u_weather == WEATHER_SNOW)
-		return mix(u_fog_color, SNOW_FOG, u_weather_amount);
-	return mix(u_fog_color, RAIN_FOG, weather_gloom() * 0.8);
-}
 
-float weather_haze()
-{
-	if (u_weather == WEATHER_SNOW)
-		return mix(1.0, SNOW_HAZE, u_weather_amount);
-	if (u_weather >= WEATHER_RAIN)
-		return mix(1.0, RAIN_HAZE, u_weather_amount);
-	return 1.0;
-}
 
 /* How bright the lightning is right now. slot says which strike it is. */
 float lightning(out float slot)
@@ -220,19 +195,14 @@ vec3 atmosphere(vec3 c)
 	float dist = SKY_DISTANCE * length(ray);
 	vec3 dir = normalize(ray);
 	vec2 shafts = texture(u_shafts, v_uv).rg;
-	float climb, thinning, optical, sun, clouds = sun_through_clouds(u_light);
+	float sun, clouds = sun_through_clouds(u_light);
 	vec3 light = light_tint();	/* the haze glows with the light that's there, orange low down, faint from the moon */
 
 	if (depth < 1.0)
 		dist = u_proj_b / (depth * 2.0 - 1.0 + u_proj_a) * length(ray);
 
-	/* Density falls with height, so this is its exact integral along the ray. */
-	climb = max(dot(dir, normalize(u_up)) * dist / FOG_HEIGHT, -FOG_MAX_DESCENT);
-	thinning = abs(climb) < 0.001 ? 1.0 : (1.0 - exp(-climb)) / climb;
-	optical = FOG_DENSITY * u_fog_amount * weather_haze() * exp(-u_camera_height / FOG_HEIGHT) * dist * thinning;
-
 	sun = pow(max(dot(dir, normalize(u_light)), 0.0), 8.0) * clouds;
-	c = mix(scene_from_gamma(min(weather_fog_color(), vec3(FOG_MAX_BRIGHT))) * (1.0 - u_ambient_loss) + SUN_SCATTER * light * sun * FOG_SUN, c, exp(-optical));
+	c = air_haze(c, dir, dist, u_up, u_light, u_fog_color);
 	return c + SUN_SCATTER * light * shafts.r * shafts.g * (SHAFT_AMBIENT + sun) * SHAFT_STRENGTH * clouds;
 }
 
@@ -259,8 +229,8 @@ void main()
 	shade_on = step(0.0001, u_shadow_strength);
 	c *= mix(1.0, occlusion.r, AO_STRENGTH * shade_on);
 	/* Contact shadows take away direct light only, which is gone after sunset. */
-	c *= mix(1.0, occlusion.g, CONTACT_STRENGTH * shade_on *
-		 clamp(dot(light_tint(), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+	c *= max(mix(1.0, occlusion.g, CONTACT_STRENGTH * u_contact_strength * shade_on *
+		 clamp(dot(light_tint(), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0)), 0.0);
 	/*
 	 The sun's shadow comes from the map drawn at the end of this frame, from this
 	 frame's own draw calls, so it is never a frame behind the bike. The surface and its
